@@ -1,0 +1,19 @@
+{
+  "name": "waydocs-ai",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WayDocs AI: orchestration service that generates tutorial videos by driving WayContext (as an MCP client), Playwright, an LLM, and TTS. Kept out of the waycontext npm package on purpose -- see docs/specs/ai-tutorial-video-generator/contracts.md, Phase 2 (Q-001).",
+  "type": "module",
+  "bin": {
+    "waydocs-ai": "src/cli.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "zod": "^3.23.8"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
