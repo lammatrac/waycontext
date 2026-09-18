@@ -56,6 +56,44 @@ test("listRuns returns every run in a runs dir, newest first", () => {
   assert.deepEqual(runs.map((r) => r.id), [second.id, first.id]);
 });
 
+test("listRuns tie-breaks runs created within the same millisecond by creation order, newest first (Phase 10 fix)", () => {
+  const runsDir = tmpRunsDir();
+
+  // Force both `triggerRun` calls to observe the exact same
+  // `createdAt` millisecond -- this is the deterministic reproduction of
+  // the flaky same-millisecond tie-break bug flagged since Phase 2
+  // (contracts.md, Phase 4/5): a real clock only occasionally lands two
+  // calls in the same millisecond, so a test that relies on real timing
+  // is itself flaky. Freezing `Date` makes the tie happen every time.
+  const RealDate = Date;
+  const frozenIso = "2024-01-01T00:00:00.000Z";
+  class FrozenDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) return new RealDate(frozenIso);
+      return new RealDate(...args);
+    }
+    static now() {
+      return new RealDate(frozenIso).getTime();
+    }
+  }
+  global.Date = FrozenDate;
+  let first;
+  let second;
+  try {
+    first = triggerRun({ target: "A" }, { runsDir });
+    second = triggerRun({ target: "B" }, { runsDir });
+  } finally {
+    global.Date = RealDate;
+  }
+
+  // Confirms the tie actually happened -- otherwise this test would prove
+  // nothing about the tie-break path.
+  assert.equal(first.createdAt, second.createdAt);
+
+  const runs = listRuns({ runsDir });
+  assert.deepEqual(runs.map((r) => r.id), [second.id, first.id]);
+});
+
 test("listRuns returns an empty array when the runs dir does not exist yet", () => {
   const runsDir = path.join(tmpRunsDir(), "does-not-exist-yet");
   assert.deepEqual(listRuns({ runsDir }), []);

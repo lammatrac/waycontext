@@ -19,6 +19,21 @@ import { randomUUID } from "node:crypto";
 
 export const RUN_STATUSES = Object.freeze(["pending", "running", "succeeded", "failed"]);
 
+// Phase 10 fix (contracts.md, flagged since Phase 2/4/5): `createdAt` has
+// only millisecond resolution, so two `triggerRun` calls in the same
+// millisecond previously sorted ambiguously in `listRuns` (the sort
+// compared equal, so `Array.prototype.sort`'s relative order for ties was
+// unspecified) -- a same-process-only monotonic counter, used purely as a
+// `listRuns` tie-breaker (never exposed as part of the ordering
+// guarantee across separate CLI processes -- this package remains a
+// placeholder file-backed store per Phase 2's contract, not a real
+// DB/queue with cross-process sequence numbers).
+let runSequenceCounter = 0;
+function nextRunSequence() {
+  runSequenceCounter += 1;
+  return runSequenceCounter;
+}
+
 const DEFAULT_RUNS_DIR = path.join(
   path.dirname(new URL(import.meta.url).pathname),
   "..",
@@ -75,6 +90,7 @@ export function triggerRun(input, options) {
     createdAt: now,
     updatedAt: now,
     history: [{ status: "pending", stage: null, at: now }],
+    _createdSeq: nextRunSequence(),
   };
 
   writeRun(runsDir, run);
@@ -101,7 +117,17 @@ export function listRuns(options) {
   return files
     .filter((f) => f.endsWith(".json"))
     .map((f) => JSON.parse(fs.readFileSync(path.join(runsDir, f), "utf8")))
-    .sort((a, b) => (a.createdAt === b.createdAt ? 0 : a.createdAt < b.createdAt ? 1 : -1));
+    .sort((a, b) => {
+      if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
+      // Same-millisecond tie: fall back to the in-process creation
+      // sequence (see `nextRunSequence` above). Runs created by a
+      // different process (no `_createdSeq`, or one from a prior process'
+      // counter) fall back to 0 -- an accepted limitation of this
+      // placeholder file-backed store, not a new one introduced here.
+      const aSeq = typeof a._createdSeq === "number" ? a._createdSeq : 0;
+      const bSeq = typeof b._createdSeq === "number" ? b._createdSeq : 0;
+      return bSeq - aSeq;
+    });
 }
 
 /**

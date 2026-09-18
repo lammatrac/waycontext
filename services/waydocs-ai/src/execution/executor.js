@@ -49,7 +49,9 @@ import path from "node:path";
 import { validateTutorialPlan } from "../tutorial/schema.js";
 import { assertRunGuardrails, assertStagingTarget, assertStepPermitted } from "../safety/guardrails.js";
 import { resolveCredential, assertCredentialsResolvable, isCredentialStep, redactSecret } from "../secrets/credentialStore.js";
+import { assertOutlineApproved } from "../approval/approvalGate.js";
 import { updateRun } from "../orchestrator/runStore.js";
+import { buildFailurePatch } from "../observability/failureTaxonomy.js";
 
 export class ExecutionError extends Error {
   constructor(reason, details = {}) {
@@ -84,6 +86,7 @@ const BLOCKED_REASONS = new Set([
   "invalid_credential_ref",
   "invalid_plan",
   "designated_account_mismatch",
+  "outline_not_approved",
 ]);
 
 function classifyFailureReason(err) {
@@ -174,7 +177,20 @@ export async function executeTutorialPlan(rawPlan, run, options = {}) {
   try {
     plan = validateTutorialPlan(rawPlan);
   } catch (err) {
-    updateRun(run.id, { status: "failed", stage: "blocked", failureReason: "invalid_plan" }, { runsDir });
+    updateRun(run.id, { status: "failed", stage: "blocked", failureReason: "invalid_plan", ...buildFailurePatch(err) }, { runsDir });
+    throw err;
+  }
+
+  // 1b. Outline-approval gate (Q-002/Q-006, Phase 9's `assertOutlineApproved`,
+  // wired in here per this phase's own brief -- see contracts.md, Phase 9's
+  // "Known integration gap"). Checked before guardrails/credentials so an
+  // un-approved run is reported for exactly that reason, not masked by a
+  // downstream pre-flight failure it would also happen to trip.
+  try {
+    assertOutlineApproved(run);
+  } catch (err) {
+    const reason = (err.details && err.details.reason) || "outline_not_approved";
+    updateRun(run.id, { status: "failed", stage: "blocked", failureReason: reason, ...buildFailurePatch(err) }, { runsDir });
     throw err;
   }
 
@@ -185,7 +201,7 @@ export async function executeTutorialPlan(rawPlan, run, options = {}) {
     assertCredentialsResolvable(plan, { store: credentialStore });
   } catch (err) {
     const reason = classifyFailureReason(err);
-    updateRun(run.id, { status: "failed", stage: stageForReason(reason), failureReason: reason }, { runsDir });
+    updateRun(run.id, { status: "failed", stage: stageForReason(reason), failureReason: reason, ...buildFailurePatch(err) }, { runsDir });
     throw err;
   }
 
@@ -338,7 +354,14 @@ export async function executeTutorialPlan(rawPlan, run, options = {}) {
   const reason = classifyFailureReason(original);
   const updated = updateRun(
     run.id,
-    { status: "failed", stage: stageForReason(reason), failureReason: reason, recording, credentialSteps: outcome.credentialSteps },
+    {
+      status: "failed",
+      stage: stageForReason(reason),
+      failureReason: reason,
+      recording,
+      credentialSteps: outcome.credentialSteps,
+      ...buildFailurePatch(original),
+    },
     { runsDir },
   );
   original.run = updated;

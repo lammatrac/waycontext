@@ -7,6 +7,8 @@
 // and is out of scope here (see contracts.md, Phase 2).
 import { triggerRun, getRun, listRuns } from "./orchestrator/runStore.js";
 import { requestApproval, approveRun, rejectRun } from "./approval/approvalGate.js";
+import { resetFixtures } from "./safety/fixtureReset.js";
+import { triggerReplan } from "./execution/replanTrigger.js";
 
 const HELP = `Usage: waydocs-ai <command> [args...]
 
@@ -19,6 +21,8 @@ Commands:
                                                         Approve a run at that gate
   reject <runId> --gate outline|publish [--rejected-by NAME] [--reason TEXT]
                                                         Reject a run at that gate (returns to planning)
+  reset-fixtures <runId>                               Run the configured fixture/seed reset (Q-008)
+  replan <runId> [--reason TEXT]                       Send a "changed" run back to planning (Q-004)
   help                                                 Show this help
 `;
 
@@ -42,7 +46,7 @@ function printJson(data) {
   console.log(JSON.stringify(data, null, 2));
 }
 
-export function main(argv) {
+export async function main(argv) {
   const [cmd, ...rest] = argv;
 
   switch (cmd) {
@@ -126,6 +130,37 @@ export function main(argv) {
       }
     }
 
+    case "reset-fixtures": {
+      const [runId] = rest;
+      if (!runId) {
+        console.error("reset-fixtures requires a run id");
+        return 1;
+      }
+      try {
+        printJson(await resetFixtures(runId));
+        return 0;
+      } catch (err) {
+        console.error(err.message || String(err));
+        return 1;
+      }
+    }
+
+    case "replan": {
+      const { flags, positional } = parseFlags(rest);
+      const [runId] = positional;
+      if (!runId) {
+        console.error("replan requires a run id");
+        return 1;
+      }
+      try {
+        printJson(await triggerReplan(runId, { reason: flags.reason }));
+        return 0;
+      } catch (err) {
+        console.error(err.message || String(err));
+        return 1;
+      }
+    }
+
     case "help":
     case undefined:
       console.log(HELP);
@@ -141,7 +176,7 @@ export function main(argv) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   let exitCode;
   try {
-    exitCode = main(process.argv.slice(2));
+    exitCode = await main(process.argv.slice(2));
   } catch (err) {
     console.error(err.message || String(err));
     exitCode = 1;

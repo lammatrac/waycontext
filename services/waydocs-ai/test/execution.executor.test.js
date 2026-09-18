@@ -19,6 +19,14 @@ function markFixturesReset(run, runsDir) {
   return updateRun(run.id, { fixturesReset: true, fixturesResetAt: new Date().toISOString() }, { runsDir });
 }
 
+// Phase 9's outline-approval gate's `approvedStage` is literally
+// `"approved"` (contracts.md, Phase 9) -- setting it directly here
+// mirrors `markFixturesReset` above, without going through the full
+// `approveRun`/gate-table machinery a unit test doesn't need.
+function markOutlineApproved(run, runsDir) {
+  return updateRun(run.id, { stage: "approved" }, { runsDir });
+}
+
 test("executeTutorialPlan rejects an invalid plan before touching guardrails or a browser", async () => {
   const runsDir = tempDir("waydocs-runs-");
   const run = triggerRun({ target: "Invalid plan test" }, { runsDir });
@@ -33,9 +41,33 @@ test("executeTutorialPlan rejects an invalid plan before touching guardrails or 
   assert.equal(persisted.failureReason, "invalid_plan");
 });
 
+test("executeTutorialPlan refuses to execute when the run's outline has not been approved (Q-002 gap, Phase 9's assertOutlineApproved)", async () => {
+  const runsDir = tempDir("waydocs-runs-");
+  // Deliberately NOT outline-approved, and NOT fixtures-reset either --
+  // proves outline-approval is checked (and reported) ahead of the
+  // fixtures/guardrail pre-flight, not just eventually reached.
+  const run = triggerRun({ target: "Outline not approved" }, { runsDir });
+  const plan = newTutorialPlan({
+    title: "t",
+    language: "en",
+    steps: [{ action: "goto", url: "http://127.0.0.1:1/" }],
+  });
+
+  await assert.rejects(
+    () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"] }),
+    (err) => err.details && err.details.reason === "outline_not_approved",
+  );
+
+  const persisted = getRun(run.id, { runsDir });
+  assert.equal(persisted.status, "failed");
+  assert.equal(persisted.stage, "blocked");
+  assert.equal(persisted.failureReason, "outline_not_approved");
+});
+
 test("executeTutorialPlan rejects when the run's fixtures have not been reset (Q-008 guardrail)", async () => {
   const runsDir = tempDir("waydocs-runs-");
-  const run = triggerRun({ target: "Fixtures not reset" }, { runsDir });
+  let run = triggerRun({ target: "Fixtures not reset" }, { runsDir });
+  run = markOutlineApproved(run, runsDir);
   const plan = newTutorialPlan({
     title: "t",
     language: "en",
@@ -56,6 +88,7 @@ test("executeTutorialPlan rejects a goto step whose URL is off the staging allow
   const runsDir = tempDir("waydocs-runs-");
   let run = triggerRun({ target: "Off allowlist" }, { runsDir });
   run = markFixturesReset(run, runsDir);
+  run = markOutlineApproved(run, runsDir);
   const plan = newTutorialPlan({
     title: "t",
     language: "en",
@@ -72,6 +105,7 @@ test("executeTutorialPlan rejects when a credentialRef cannot be resolved", asyn
   const runsDir = tempDir("waydocs-runs-");
   let run = triggerRun({ target: "Missing credential" }, { runsDir });
   run = markFixturesReset(run, runsDir);
+  run = markOutlineApproved(run, runsDir);
   const plan = newTutorialPlan({
     title: "t",
     language: "en",
@@ -91,6 +125,16 @@ test("executeTutorialPlan refuses a destructive step that is not in an approved 
   const runsDir = tempDir("waydocs-runs-");
   let run = triggerRun({ target: "Destructive without approval" }, { runsDir });
   run = markFixturesReset(run, runsDir);
+  // Outline-approved (needed to clear Phase 10's new gate) but the
+  // destructive-step gate is exercised via an explicit `planApproved:
+  // false` override below -- Phase 6's default derives `planApproved`
+  // from this same `run.stage === "approved"` value (Phase 9's contract),
+  // so once the outline gate is cleared the default alone can no longer
+  // isolate "outline approved" from "plan/destructive-step approved" --
+  // there is no separate plan-approval gate in this system yet. The
+  // override keeps this test asserting Phase 3/6's destructive-step
+  // mechanism specifically, independent of the outline gate.
+  run = markOutlineApproved(run, runsDir);
   const plan = newTutorialPlan({
     title: "t",
     language: "en",
@@ -100,7 +144,7 @@ test("executeTutorialPlan refuses a destructive step that is not in an approved 
   });
 
   await assert.rejects(
-    () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"] }),
+    () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"], planApproved: false }),
     GuardrailViolation,
   );
 
@@ -133,6 +177,7 @@ test("executeTutorialPlan runs a full goto+type(value)+type(credentialRef)+click
   const mediaDir = tempDir("waydocs-media-");
   let run = triggerRun({ target: "Fixture login flow" }, { runsDir });
   run = markFixturesReset(run, runsDir);
+  run = markOutlineApproved(run, runsDir);
 
   process.env.WAYDOCS_AI_CREDENTIAL_FIXTURE_TEST_PASSWORD = "dummy-secret-value";
   t.after(() => delete process.env.WAYDOCS_AI_CREDENTIAL_FIXTURE_TEST_PASSWORD);
@@ -191,6 +236,7 @@ test("executeTutorialPlan treats an unresolvable target as 'changed' and aborts 
   const mediaDir = tempDir("waydocs-media-");
   let run = triggerRun({ target: "Unresolvable target" }, { runsDir });
   run = markFixturesReset(run, runsDir);
+  run = markOutlineApproved(run, runsDir);
 
   const plan = newTutorialPlan({
     title: "Broken plan",
@@ -224,6 +270,7 @@ test("executeTutorialPlan blocks on a designated-account mismatch before any fur
   const mediaDir = tempDir("waydocs-media-");
   let run = triggerRun({ target: "Wrong account" }, { runsDir });
   run = markFixturesReset(run, runsDir);
+  run = markOutlineApproved(run, runsDir);
 
   const plan = newTutorialPlan({
     title: "Login as wrong account",
