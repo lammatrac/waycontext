@@ -1,0 +1,254 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { newTutorialPlan } from "../src/tutorial/schema.js";
+import { GuardrailViolation } from "../src/safety/guardrails.js";
+import { CredentialResolutionError } from "../src/secrets/credentialStore.js";
+import { triggerRun, getRun, updateRun } from "../src/orchestrator/runStore.js";
+import { executeTutorialPlan, verifyDesignatedAccount, ExecutionError } from "../src/execution/executor.js";
+import { startLoginFixtureServer } from "./fixtures/loginFixtureServer.js";
+
+function tempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function markFixturesReset(run, runsDir) {
+  return updateRun(run.id, { fixturesReset: true, fixturesResetAt: new Date().toISOString() }, { runsDir });
+}
+
+test("executeTutorialPlan rejects an invalid plan before touching guardrails or a browser", async () => {
+  const runsDir = tempDir("waydocs-runs-");
+  const run = triggerRun({ target: "Invalid plan test" }, { runsDir });
+
+  await assert.rejects(
+    () => executeTutorialPlan({ title: "", language: "en", steps: [] }, run, { runsDir }),
+  );
+
+  const persisted = getRun(run.id, { runsDir });
+  assert.equal(persisted.status, "failed");
+  assert.equal(persisted.stage, "blocked");
+  assert.equal(persisted.failureReason, "invalid_plan");
+});
+
+test("executeTutorialPlan rejects when the run's fixtures have not been reset (Q-008 guardrail)", async () => {
+  const runsDir = tempDir("waydocs-runs-");
+  const run = triggerRun({ target: "Fixtures not reset" }, { runsDir });
+  const plan = newTutorialPlan({
+    title: "t",
+    language: "en",
+    steps: [{ action: "goto", url: "http://127.0.0.1:1/" }],
+  });
+
+  await assert.rejects(
+    () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"] }),
+    GuardrailViolation,
+  );
+
+  const persisted = getRun(run.id, { runsDir });
+  assert.equal(persisted.status, "failed");
+  assert.equal(persisted.stage, "blocked");
+});
+
+test("executeTutorialPlan rejects a goto step whose URL is off the staging allowlist (AC-007)", async () => {
+  const runsDir = tempDir("waydocs-runs-");
+  let run = triggerRun({ target: "Off allowlist" }, { runsDir });
+  run = markFixturesReset(run, runsDir);
+  const plan = newTutorialPlan({
+    title: "t",
+    language: "en",
+    steps: [{ action: "goto", url: "http://not-allowed.example.com/" }],
+  });
+
+  await assert.rejects(
+    () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"] }),
+    GuardrailViolation,
+  );
+});
+
+test("executeTutorialPlan rejects when a credentialRef cannot be resolved", async () => {
+  const runsDir = tempDir("waydocs-runs-");
+  let run = triggerRun({ target: "Missing credential" }, { runsDir });
+  run = markFixturesReset(run, runsDir);
+  const plan = newTutorialPlan({
+    title: "t",
+    language: "en",
+    steps: [
+      { action: "goto", url: "http://127.0.0.1:1/" },
+      { action: "type", target: "Password", credentialRef: "DEFINITELY_MISSING_TEST_REF" },
+    ],
+  });
+
+  await assert.rejects(
+    () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"] }),
+    CredentialResolutionError,
+  );
+});
+
+test("executeTutorialPlan refuses a destructive step that is not in an approved plan (Q-003/EDGE-002)", async () => {
+  const runsDir = tempDir("waydocs-runs-");
+  let run = triggerRun({ target: "Destructive without approval" }, { runsDir });
+  run = markFixturesReset(run, runsDir);
+  const plan = newTutorialPlan({
+    title: "t",
+    language: "en",
+    // No preceding `goto` needed -- assertStepPermitted throws before this
+    // step's click is ever attempted against the (blank) page.
+    steps: [{ action: "click", target: "Delete Account" }],
+  });
+
+  await assert.rejects(
+    () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"] }),
+    GuardrailViolation,
+  );
+
+  const persisted = getRun(run.id, { runsDir });
+  assert.equal(persisted.status, "failed");
+  assert.equal(persisted.stage, "blocked");
+  assert.equal(persisted.failureReason, "guardrail_violation");
+});
+
+
+test("verifyDesignatedAccount resolves when expectedText is visible, rejects when it is not (AC-007 primitive)", async () => {
+  const fakePageHit = { getByText: () => ({ count: async () => 1 }) };
+  await assert.doesNotReject(() => verifyDesignatedAccount(fakePageHit, { expectedText: "testuser" }));
+
+  const fakePageMiss = { getByText: () => ({ count: async () => 0 }) };
+  await assert.rejects(
+    () => verifyDesignatedAccount(fakePageMiss, { expectedText: "testuser" }),
+    (err) => err instanceof ExecutionError && err.details.reason === "designated_account_mismatch",
+  );
+
+  // No designatedAccount configured => no-op, never throws.
+  await assert.doesNotReject(() => verifyDesignatedAccount(fakePageMiss, null));
+});
+
+test("executeTutorialPlan runs a full goto+type(value)+type(credentialRef)+click flow against a local fixture", async (t) => {
+  const fixture = await startLoginFixtureServer();
+  t.after(() => fixture.close());
+
+  const runsDir = tempDir("waydocs-runs-");
+  const mediaDir = tempDir("waydocs-media-");
+  let run = triggerRun({ target: "Fixture login flow" }, { runsDir });
+  run = markFixturesReset(run, runsDir);
+
+  process.env.WAYDOCS_AI_CREDENTIAL_FIXTURE_TEST_PASSWORD = "dummy-secret-value";
+  t.after(() => delete process.env.WAYDOCS_AI_CREDENTIAL_FIXTURE_TEST_PASSWORD);
+
+  const plan = newTutorialPlan({
+    title: "Fixture login flow",
+    language: "en",
+    steps: [
+      { action: "goto", url: `${fixture.url}/` },
+      { action: "type", target: "Username", value: "testuser" },
+      { action: "type", target: "Password", credentialRef: "FIXTURE_TEST_PASSWORD" },
+      { action: "click", target: "Log In" },
+    ],
+  });
+
+  const result = await executeTutorialPlan(plan, run, {
+    runsDir,
+    mediaDir,
+    allowlist: ["127.0.0.1"],
+    designatedAccount: { checkAfterStepIndex: 3, expectedText: "testuser" },
+  });
+
+  assert.equal(result.status, "succeeded");
+
+  // Real fixture-state assertion, not just "it didn't throw": the server
+  // itself observed the click's client-side navigation to /dashboard.
+  assert.equal(fixture.lastDashboardUser(), "testuser");
+
+  // Recording artifacts actually exist on disk.
+  assert.ok(result.recording.videoPath, "expected a video path");
+  assert.ok(fs.existsSync(result.recording.videoPath), "video file should exist");
+  assert.ok(fs.statSync(result.recording.videoPath).size > 0, "video file should be non-empty");
+  assert.ok(result.recording.tracePath, "expected a trace path");
+  assert.ok(fs.existsSync(result.recording.tracePath), "trace file should exist");
+
+  // Credential-derived step timing metadata recorded, for Phase 8 -- no value.
+  assert.equal(result.credentialSteps.length, 1);
+  assert.equal(result.credentialSteps[0].stepIndex, 2);
+  assert.ok(result.credentialSteps[0].startedAt);
+  assert.ok(result.credentialSteps[0].endedAt);
+
+  const persisted = getRun(run.id, { runsDir });
+  assert.equal(persisted.status, "succeeded");
+  assert.equal(persisted.stage, "executed");
+
+  // No secret leakage into the run record on disk anywhere.
+  const runFileContents = fs.readFileSync(path.join(runsDir, `${run.id}.json`), "utf8");
+  assert.ok(!runFileContents.includes("dummy-secret-value"), "run file must never contain the resolved secret");
+});
+
+test("executeTutorialPlan treats an unresolvable target as 'changed' and aborts without running later steps (Q-004)", async (t) => {
+  const fixture = await startLoginFixtureServer();
+  t.after(() => fixture.close());
+
+  const runsDir = tempDir("waydocs-runs-");
+  const mediaDir = tempDir("waydocs-media-");
+  let run = triggerRun({ target: "Unresolvable target" }, { runsDir });
+  run = markFixturesReset(run, runsDir);
+
+  const plan = newTutorialPlan({
+    title: "Broken plan",
+    language: "en",
+    steps: [
+      { action: "goto", url: `${fixture.url}/` },
+      { action: "click", target: "This Button Does Not Exist Anymore" },
+      { action: "click", target: "Log In" }, // must never run
+    ],
+  });
+
+  await assert.rejects(
+    () => executeTutorialPlan(plan, run, { runsDir, mediaDir, allowlist: ["127.0.0.1"], actionTimeoutMs: 300 }),
+    (err) => err instanceof ExecutionError && err.details.reason === "target_unresolved" && err.details.stepIndex === 1,
+  );
+
+  assert.equal(fixture.lastDashboardUser(), null, "the step after the unresolved one must never have executed");
+
+  const persisted = getRun(run.id, { runsDir });
+  assert.equal(persisted.status, "failed");
+  assert.equal(persisted.stage, "changed");
+  assert.equal(persisted.changed.stepIndex, 1);
+  assert.equal(persisted.changed.reason, "target_unresolved");
+});
+
+test("executeTutorialPlan blocks on a designated-account mismatch before any further step runs (AC-007)", async (t) => {
+  const fixture = await startLoginFixtureServer();
+  t.after(() => fixture.close());
+
+  const runsDir = tempDir("waydocs-runs-");
+  const mediaDir = tempDir("waydocs-media-");
+  let run = triggerRun({ target: "Wrong account" }, { runsDir });
+  run = markFixturesReset(run, runsDir);
+
+  const plan = newTutorialPlan({
+    title: "Login as wrong account",
+    language: "en",
+    steps: [
+      { action: "goto", url: `${fixture.url}/` },
+      { action: "type", target: "Username", value: "testuser" },
+      { action: "click", target: "Log In" },
+      { action: "click", target: "Log In" }, // must never run (unreachable but proves no further steps happen)
+    ],
+  });
+
+  await assert.rejects(
+    () =>
+      executeTutorialPlan(plan, run, {
+        runsDir,
+        mediaDir,
+        allowlist: ["127.0.0.1"],
+        designatedAccount: { checkAfterStepIndex: 2, expectedText: "not-the-designated-account" },
+      }),
+    (err) => err instanceof ExecutionError && err.details.reason === "designated_account_mismatch",
+  );
+
+  const persisted = getRun(run.id, { runsDir });
+  assert.equal(persisted.status, "failed");
+  assert.equal(persisted.stage, "blocked");
+  assert.equal(persisted.failureReason, "designated_account_mismatch");
+});
