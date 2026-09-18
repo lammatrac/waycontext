@@ -6,6 +6,7 @@
 // mode's CI-on-deploy trigger is explicitly "(later phase)" in the spec
 // and is out of scope here (see contracts.md, Phase 2).
 import { triggerRun, getRun, listRuns } from "./orchestrator/runStore.js";
+import { requestApproval, approveRun, rejectRun } from "./approval/approvalGate.js";
 
 const HELP = `Usage: waydocs-ai <command> [args...]
 
@@ -13,6 +14,11 @@ Commands:
   run <target> [--requested-by NAME] [--notes TEXT]   Trigger a run
   status <runId>                                      Print one run as JSON
   list                                                 Print every run as JSON
+  request-approval <runId> --gate outline|publish      Open an approval gate (Q-006)
+  approve <runId> --gate outline|publish [--approved-by NAME]
+                                                        Approve a run at that gate
+  reject <runId> --gate outline|publish [--rejected-by NAME] [--reason TEXT]
+                                                        Reject a run at that gate (returns to planning)
   help                                                 Show this help
 `;
 
@@ -70,6 +76,54 @@ export function main(argv) {
     case "list": {
       printJson(listRuns());
       return 0;
+    }
+
+    case "request-approval": {
+      const { flags, positional } = parseFlags(rest);
+      const [runId] = positional;
+      if (!runId || !flags.gate) {
+        console.error("request-approval requires a run id and --gate outline|publish");
+        return 1;
+      }
+      try {
+        printJson(requestApproval(runId, flags.gate));
+        return 0;
+      } catch (err) {
+        console.error(err.message || String(err));
+        return 1;
+      }
+    }
+
+    case "approve": {
+      const { flags, positional } = parseFlags(rest);
+      const [runId] = positional;
+      if (!runId || !flags.gate) {
+        console.error("approve requires a run id and --gate outline|publish");
+        return 1;
+      }
+      try {
+        printJson(approveRun(runId, flags.gate, { approvedBy: flags["approved-by"] }));
+        return 0;
+      } catch (err) {
+        console.error(err.message || String(err));
+        return 1;
+      }
+    }
+
+    case "reject": {
+      const { flags, positional } = parseFlags(rest);
+      const [runId] = positional;
+      if (!runId || !flags.gate) {
+        console.error("reject requires a run id and --gate outline|publish");
+        return 1;
+      }
+      try {
+        printJson(rejectRun(runId, flags.gate, { rejectedBy: flags["rejected-by"], reason: flags.reason }));
+        return 0;
+      } catch (err) {
+        console.error(err.message || String(err));
+        return 1;
+      }
     }
 
     case "help":
