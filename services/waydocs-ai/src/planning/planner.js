@@ -9,16 +9,20 @@
  * (e.g. truncated at `max_tokens`); it counts against `maxAttempts`.
  *
  * Whatever the provider guarantees (structured outputs, etc.), every
- * proposal is re-validated here with the plan schema, the staging allowlist
- * and the known credential refs. A refusal is never retried; schema
+ * proposal is re-validated here with the plan schema, the staging origin +
+ * allowlist and the credential bindings. A refusal is never retried; schema
  * failures are retried with the zod issues fed back; safety violations
- * (non-allowlisted URL, unknown credential ref) fail closed immediately.
+ * (off-origin / non-allowlisted URL, unknown credential ref, credential typed
+ * into a field it isn't bound to) fail closed immediately.
  *
- * The prompt carries credential ref NAMES only, never resolved values.
+ * `credentialRefs` is `[{ ref, allowedTargets: string[] }]`: each credential
+ * may only be typed into one of its allowed targets (exact match after trim).
+ * The prompt carries credential ref NAMES and their targets only, never
+ * resolved values.
  */
 import { ZodError } from "zod";
 
-import { assertStagingTarget, GuardrailViolation } from "../safety/guardrails.js";
+import { assertStagingTarget, GuardrailViolation, loadStagingAllowlist } from "../safety/guardrails.js";
 import { validateTutorialPlan } from "../tutorial/schema.js";
 
 export const PLANNING_ERROR_REASONS = Object.freeze([
@@ -26,7 +30,9 @@ export const PLANNING_ERROR_REASONS = Object.freeze([
   "refused",
   "target_not_allowlisted",
   "unknown_credential_ref",
+  "credential_target_not_allowed",
   "outline_not_approved",
+  "invalid_config",
 ]);
 
 export class PlanningError extends Error {
@@ -59,11 +65,14 @@ export function buildPlannerPrompt(outline, { language, stagingBaseUrl, credenti
   ].join("\n");
 
   const lines = [`Staging base URL: ${stagingBaseUrl}`, `Narration language: ${language}`, ""];
-  lines.push(
-    credentialRefs.length
-      ? `Available credential refs (names only): ${credentialRefs.join(", ")}`
-      : "Available credential refs: none",
-  );
+  if (credentialRefs.length) {
+    lines.push("Available credential refs (names only; each may only be typed into its allowed targets):");
+    for (const { ref, allowedTargets } of credentialRefs) {
+      lines.push(`  - ${ref}: allowed targets ${allowedTargets.map((t) => JSON.stringify(t)).join(", ")}`);
+    }
+  } else {
+    lines.push("Available credential refs: none");
+  }
   lines.push("", "Outline:");
   for (const section of (outline && outline.sections) || []) {
     lines.push(`Section: ${section.title}`);
@@ -87,19 +96,70 @@ function formatZodIssues(err) {
     .join("\n");
 }
 
-function assertKnownCredentialRefs(plan, credentialRefs) {
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function validateConfig({ language, stagingBaseUrl, credentialRefs }) {
+  if (!isNonEmptyString(language)) {
+    throw new PlanningError("invalid_config", { field: "language" });
+  }
+  let origin;
+  try {
+    const base = new URL(stagingBaseUrl);
+    if (base.protocol !== "http:" && base.protocol !== "https:") throw new Error("not http(s)");
+    origin = base.origin;
+  } catch {
+    throw new PlanningError("invalid_config", { field: "stagingBaseUrl" });
+  }
+  if (!Array.isArray(credentialRefs)) {
+    throw new PlanningError("invalid_config", { field: "credentialRefs" });
+  }
+  credentialRefs.forEach((entry, index) => {
+    const valid =
+      entry &&
+      typeof entry === "object" &&
+      isNonEmptyString(entry.ref) &&
+      Array.isArray(entry.allowedTargets) &&
+      entry.allowedTargets.length > 0 &&
+      entry.allowedTargets.every(isNonEmptyString);
+    if (!valid) throw new PlanningError("invalid_config", { field: "credentialRefs", index });
+  });
+  return origin;
+}
+
+function assertCredentialBindings(plan, credentialRefs) {
   plan.steps.forEach((step, index) => {
-    if (step.action === "type" && step.credentialRef !== undefined && !credentialRefs.includes(step.credentialRef)) {
+    if (step.action !== "type" || step.credentialRef === undefined) return;
+    const binding = credentialRefs.find((entry) => entry.ref === step.credentialRef);
+    if (!binding) {
       throw new PlanningError("unknown_credential_ref", { index, credentialRef: step.credentialRef });
+    }
+    const target = step.target.trim();
+    if (!binding.allowedTargets.some((allowed) => allowed.trim() === target)) {
+      throw new PlanningError("credential_target_not_allowed", {
+        index,
+        credentialRef: step.credentialRef,
+        target: step.target,
+      });
     }
   });
 }
 
-function assertAllowlistedTargets(plan, allowlist) {
-  // The allowlist half of `assertRunGuardrails`: at planning time no fixture
-  // reset has happened yet, so the run-level precondition isn't checked here.
+function assertAllowedTargets(plan, { origin, allowlist }) {
   plan.steps.forEach((step, index) => {
     if (step.action !== "goto") return;
+    let url;
+    try {
+      url = new URL(step.url);
+    } catch {
+      throw new PlanningError("target_not_allowlisted", { index, url: step.url });
+    }
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.origin !== origin) {
+      throw new PlanningError("target_not_allowlisted", { index, url: step.url, expectedOrigin: origin });
+    }
+    // The allowlist half of `assertRunGuardrails`: at planning time no fixture
+    // reset has happened yet, so the run-level precondition isn't checked here.
     try {
       assertStagingTarget(step.url, allowlist);
     } catch (err) {
@@ -117,11 +177,13 @@ function assertAllowlistedTargets(plan, allowlist) {
  */
 export async function planFromOutline(
   outline,
-  { provider, language, stagingBaseUrl, credentialRefs = [], allowlist = [], maxAttempts = 2 } = {},
+  { provider, language, stagingBaseUrl, credentialRefs = [], allowlist, maxAttempts = 2 } = {},
 ) {
   if (!provider || typeof provider.proposePlan !== "function") {
     throw new TypeError("planFromOutline requires a provider with proposePlan()");
   }
+  const origin = validateConfig({ language, stagingBaseUrl, credentialRefs });
+  const resolvedAllowlist = loadStagingAllowlist({ allowlist });
   const { system, prompt } = buildPlannerPrompt(outline, { language, stagingBaseUrl, credentialRefs });
 
   let feedback;
@@ -149,8 +211,8 @@ export async function planFromOutline(
       continue;
     }
 
-    assertKnownCredentialRefs(plan, credentialRefs);
-    assertAllowlistedTargets(plan, allowlist);
+    assertCredentialBindings(plan, credentialRefs);
+    assertAllowedTargets(plan, { origin, allowlist: resolvedAllowlist });
     return plan;
   }
 

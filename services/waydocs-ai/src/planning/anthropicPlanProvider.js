@@ -1,17 +1,22 @@
 /**
  * PlanProvider backed by the Anthropic Messages API (structured outputs).
  *
- * - `client.beta.messages.parse` with `output_config.format` built by
- *   `betaZodOutputFormat` from a zod schema that mirrors `tutorialPlanSchema`
- *   minus refinements/defaults (the planner re-validates with the real schema).
+ * - `client.beta.messages.create` with `output_config.format` = the JSON
+ *   schema built by `betaZodOutputFormat` from a zod schema that mirrors
+ *   `tutorialPlanSchema` minus refinements/defaults (the planner re-validates
+ *   with the real schema).
+ * - `create` rather than `parse`: `parse` parses every text block regardless
+ *   of `stop_reason` and throws on non-JSON, which would turn a refusal that
+ *   carries text into a (retried) invalid attempt. Here `stop_reason` is
+ *   checked FIRST, and only then is the text block parsed.
  * - Thinking is always on for the default model, so no `thinking` param is
  *   sent; depth is set with `output_config.effort`. No forced `tool_choice`.
  * - Opts into server-side refusal fallbacks (`fallbacks: "default"`).
- * - `stop_reason === "refusal"` is checked before reading any content and
- *   mapped to `{ refusal }` (never retried by the planner); `max_tokens` and
- *   unparseable output are mapped to `{ invalid }` (one counted attempt).
+ * - `refusal` -> `{ refusal }` (never retried by the planner); `max_tokens`,
+ *   non-JSON and schema-mismatched output -> `{ invalid }` (one attempt).
+ * - Model: explicit `model` option > `WAYDOCS_AI_PLANNER_MODEL` > default.
  */
-import Anthropic, { AnthropicError, APIError } from "@anthropic-ai/sdk";
+import Anthropic from "@anthropic-ai/sdk";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import * as z from "zod/v4";
 
@@ -36,32 +41,37 @@ export const llmTutorialPlanSchema = z.object({
   steps: z.array(llmStepSchema),
 });
 
+const { type: formatType, schema: formatSchema } = betaZodOutputFormat(llmTutorialPlanSchema);
+const OUTPUT_FORMAT = Object.freeze({ type: formatType, schema: formatSchema });
+
 function userContent(prompt, feedback) {
   return feedback ? `${prompt}\n\n${feedback}` : prompt;
 }
 
-export function createAnthropicPlanProvider({ client, model = DEFAULT_PLAN_MODEL, maxTokens = 16000 } = {}) {
+function formatIssues(issues) {
+  return issues
+    .map((issue) => `${issue.path.length ? issue.path.join(".") : "(root)"}: ${issue.message}`)
+    .join("\n");
+}
+
+export function createAnthropicPlanProvider({
+  client,
+  model = process.env.WAYDOCS_AI_PLANNER_MODEL || DEFAULT_PLAN_MODEL,
+  maxTokens = 16000,
+} = {}) {
   const api = client || new Anthropic();
   return {
     async proposePlan({ system, prompt, feedback } = {}) {
-      let response;
-      try {
-        response = await api.beta.messages.parse({
-          model,
-          max_tokens: maxTokens,
-          system,
-          messages: [{ role: "user", content: userContent(prompt, feedback) }],
-          output_config: { effort: "medium", format: betaZodOutputFormat(llmTutorialPlanSchema) },
-          betas: [SERVER_SIDE_FALLBACK_BETA],
-          fallbacks: "default",
-        });
-      } catch (err) {
-        // The SDK throws an AnthropicError when structured output can't be
-        // parsed; API/network errors (APIError subclasses) propagate.
-        const isParseFailure = err instanceof AnthropicError && !(err instanceof APIError);
-        if (isParseFailure) return { invalid: `unparseable structured output: ${err.message}` };
-        throw err;
-      }
+      // API/network errors propagate; they are not invalid plan attempts.
+      const response = await api.beta.messages.create({
+        model,
+        max_tokens: maxTokens,
+        system,
+        messages: [{ role: "user", content: userContent(prompt, feedback) }],
+        output_config: { effort: "medium", format: OUTPUT_FORMAT },
+        betas: [SERVER_SIDE_FALLBACK_BETA],
+        fallbacks: "default",
+      });
 
       if (response.stop_reason === "refusal") {
         return { refusal: (response.stop_details && response.stop_details.category) || "refused" };
@@ -69,10 +79,21 @@ export function createAnthropicPlanProvider({ client, model = DEFAULT_PLAN_MODEL
       if (response.stop_reason === "max_tokens") {
         return { invalid: "response truncated at max_tokens" };
       }
-      if (!response.parsed_output) {
-        return { invalid: "no parsed structured output in response" };
+
+      const textBlock = (response.content || []).find((block) => block.type === "text");
+      if (!textBlock) return { invalid: "response contained no text block" };
+
+      let data;
+      try {
+        data = JSON.parse(textBlock.text);
+      } catch (err) {
+        return { invalid: `response was not valid JSON: ${err.message}` };
       }
-      return { plan: response.parsed_output };
+      const parsed = llmTutorialPlanSchema.safeParse(data);
+      if (!parsed.success) {
+        return { invalid: `response did not match the plan schema:\n${formatIssues(parsed.error.issues)}` };
+      }
+      return { plan: parsed.data };
     },
   };
 }

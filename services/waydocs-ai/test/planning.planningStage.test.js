@@ -101,3 +101,20 @@ test("runPlanningStage requires an approved outline", async () => {
   assert.equal(persisted.failureReason, "planning_failed");
   assert.equal(persisted.lastFailure.reason, "outline_not_approved");
 });
+
+test("runPlanningStage rethrows the original planning error even if recording the failure fails", async () => {
+  const { runsDir, runId } = setup();
+  const provider = {
+    calls: [],
+    async proposePlan() {
+      // Make the run file unwritable-as-JSON so updateRun throws in the catch.
+      fs.writeFileSync(path.join(runsDir, `${runId}.json`), "{ not json");
+      return { refusal: "x" };
+    },
+  };
+  await assert.rejects(runPlanningStage(runId, options(provider, runsDir)), (err) => {
+    assert.ok(err instanceof PlanningError);
+    assert.equal(err.reason, "refused");
+    return true;
+  });
+});

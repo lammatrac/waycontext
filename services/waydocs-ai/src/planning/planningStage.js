@@ -38,11 +38,15 @@ export async function runPlanningStage(
 
     return updateRun(runId, { stage: "planned", plan, planHash: hashPlan(plan) }, { runsDir });
   } catch (err) {
-    updateRun(
-      runId,
-      { status: "failed", stage: "blocked", failureReason: "planning_failed", ...buildFailurePatch(err) },
-      { runsDir },
-    );
+    try {
+      updateRun(
+        runId,
+        { status: "failed", stage: "blocked", failureReason: "planning_failed", ...buildFailurePatch(err) },
+        { runsDir },
+      );
+    } catch {
+      // Recording the failure is best-effort; the planning error is what the caller needs.
+    }
     throw err;
   }
 }
