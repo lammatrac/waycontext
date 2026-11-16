@@ -1,0 +1,183 @@
+{
+  "schema_version": 1,
+  "feature": "WayDocs AI pipeline completion",
+  "slug": "waydocs-ai-pipeline-completion",
+  "created_at": "2026-11-16T04:36:54.564Z",
+  "updated_at": "2026-11-16T04:37:45.212Z",
+  "root_id": "n1",
+  "nodes": {
+    "n1": {
+      "id": "n1",
+      "type": "feature",
+      "title": "WayDocs AI pipeline completion",
+      "status": "open",
+      "review": "unknown",
+      "confidence": null,
+      "evidence": [],
+      "alternatives": [],
+      "selected": null,
+      "affected_files": [
+        "src/approval/approvalGate.js",
+        "src/execution/executor.js",
+        "src/tutorial/planHash.js",
+        "src/planning/planner.js",
+        "src/planning/anthropicPlanProvider.js",
+        "src/planning/planningStage.js",
+        "src/waycontext/mcpClient.js",
+        "src/narration/openaiTtsProvider.js",
+        "src/narration/audioProbe.js",
+        "src/orchestrator/pipeline.js",
+        "src/orchestrator/deps.js",
+        "src/cli.js",
+        "package.json"
+      ],
+      "risk": "high",
+      "notes": "Plan: tasks/context/waydocs-ai-pipeline-completion/plan.md (main checkout). Evidence: evidence.md alongside. 7 tasks; baseline 178/178 tests.",
+      "children": [
+        "d1",
+        "d2",
+        "d3",
+        "d4"
+      ]
+    },
+    "d1": {
+      "id": "d1",
+      "type": "decision",
+      "title": "Who turns an approved outline into tutorial-plan.json?",
+      "status": "open",
+      "review": "assumed",
+      "confidence": null,
+      "evidence": [
+        "spec REQ-004 L138-144",
+        "outlineGenerator.js:135 outline has route/sourceText only",
+        "spec L502 LLM provider configurable, vendor unnamed"
+      ],
+      "alternatives": [
+        {
+          "id": "d1a",
+          "label": "LLM planner (Claude claude-opus-5-5) behind a PlanProvider interface",
+          "pros": [
+            "REQ-004: AI owns planning",
+            "Outline lacks step order, values and full URLs"
+          ],
+          "cons": [
+            "Third-party data flow (spec 6.2.6 L405)",
+            "Non-deterministic: needs re-validation and capped retries"
+          ]
+        },
+        {
+          "id": "d1b",
+          "label": "Deterministic mapping from richer operator seeds",
+          "pros": [
+            "No LLM cost or nondeterminism"
+          ],
+          "cons": [
+            "Operator hand-writes steps; contradicts REQ-004"
+          ]
+        }
+      ],
+      "selected": "d1a",
+      "affected_files": [],
+      "risk": null,
+      "notes": null,
+      "children": []
+    },
+    "d2": {
+      "id": "d2",
+      "type": "decision",
+      "title": "What authorizes destructive steps?",
+      "status": "open",
+      "review": "verified",
+      "confidence": null,
+      "evidence": [
+        "approvalGate.js:42 outline approvedStage = approved",
+        "executor.js:161 planApproved = run.stage === approved",
+        "guardrails.js:119 assertStepPermitted"
+      ],
+      "alternatives": [
+        {
+          "id": "d2a",
+          "label": "New plan gate; approval bound to SHA-256 of the exact plan",
+          "pros": [
+            "Human sees concrete steps (Q-003)",
+            "A plan edited after approval is refused"
+          ],
+          "cons": [
+            "Third human gate",
+            "Existing executor tests must approve two gates"
+          ]
+        },
+        {
+          "id": "d2b",
+          "label": "Keep outline approval as authorization (status quo)",
+          "pros": [
+            "No change"
+          ],
+          "cons": [
+            "Destructive steps run on a plan no human saw"
+          ]
+        }
+      ],
+      "selected": "d2a",
+      "affected_files": [],
+      "risk": "high",
+      "notes": null,
+      "children": []
+    },
+    "d3": {
+      "id": "d3",
+      "type": "decision",
+      "title": "Which real TTS provider first?",
+      "status": "open",
+      "review": "assumed",
+      "confidence": null,
+      "evidence": [],
+      "alternatives": [
+        {
+          "id": "d3a",
+          "label": "OpenAI TTS (spec-named); local fake stays default",
+          "pros": [
+            "Named in spec L171",
+            "Duration measured by ffprobe, already required by Phase 8"
+          ],
+          "cons": [
+            "Model/voice names must be verified at implementation",
+            "Vietnamese quality unverified"
+          ]
+        }
+      ],
+      "selected": "d3a",
+      "affected_files": [],
+      "risk": null,
+      "notes": null,
+      "children": []
+    },
+    "d4": {
+      "id": "d4",
+      "type": "decision",
+      "title": "How does a run move between stages?",
+      "status": "open",
+      "review": "inferred",
+      "confidence": null,
+      "evidence": [],
+      "alternatives": [
+        {
+          "id": "d4a",
+          "label": "Resumable advanceRun state machine that stops at each gate",
+          "pros": [
+            "Gates are human and asynchronous",
+            "Re-calls are idempotent no-ops"
+          ],
+          "cons": [
+            "Rejection at any gate re-runs the outline stage (Q-006 contract)"
+          ]
+        }
+      ],
+      "selected": "d4a",
+      "affected_files": [],
+      "risk": "medium",
+      "notes": null,
+      "children": []
+    }
+  }
+}
