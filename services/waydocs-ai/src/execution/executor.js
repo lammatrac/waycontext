@@ -49,7 +49,7 @@ import path from "node:path";
 import { validateTutorialPlan } from "../tutorial/schema.js";
 import { assertRunGuardrails, assertStagingTarget, assertStepPermitted } from "../safety/guardrails.js";
 import { resolveCredential, assertCredentialsResolvable, isCredentialStep, redactSecret } from "../secrets/credentialStore.js";
-import { assertOutlineApproved } from "../approval/approvalGate.js";
+import { assertOutlineApproved, assertPlanApproved } from "../approval/approvalGate.js";
 import { updateRun } from "../orchestrator/runStore.js";
 import { buildFailurePatch } from "../observability/failureTaxonomy.js";
 
@@ -87,6 +87,8 @@ const BLOCKED_REASONS = new Set([
   "invalid_plan",
   "designated_account_mismatch",
   "outline_not_approved",
+  "plan_not_approved",
+  "plan_hash_mismatch",
 ]);
 
 function classifyFailureReason(err) {
@@ -134,8 +136,10 @@ export async function verifyDesignatedAccount(page, designatedAccount) {
  *     `assertStagingTarget`).
  *   - `credentialStore` -- passed through to Phase 5's credential functions;
  *     omit to use the default env-var-backed store.
- *   - `planApproved` -- boolean; defaults to `run.stage === "approved"`
- *     (Phase 9's eventual approval-gate stage value, per contracts.md).
+ *   - `planApproved` -- may only LOWER permission: an explicit `false`
+ *     forbids destructive steps even for an approved plan. It can never
+ *     grant it; `assertPlanApproved` always runs and is the only source of
+ *     plan approval.
  *   - `runsDir`, `mediaDir` -- override Phase 2's runs dir / this phase's
  *     recording output dir (else `WAYDOCS_AI_RUNS_DIR` / `WAYDOCS_AI_MEDIA_DIR`
  *     env vars, else package-relative defaults).
@@ -158,7 +162,7 @@ export async function executeTutorialPlan(rawPlan, run, options = {}) {
   const {
     allowlist,
     credentialStore,
-    planApproved = Boolean(run) && run.stage === "approved",
+    planApproved: planApprovedOverride,
     runsDir,
     browserType = chromium,
     launchOptions = { headless: true },
@@ -193,6 +197,18 @@ export async function executeTutorialPlan(rawPlan, run, options = {}) {
     updateRun(run.id, { status: "failed", stage: "blocked", failureReason: reason, ...buildFailurePatch(err) }, { runsDir });
     throw err;
   }
+
+  // 1c. Plan-approval gate: the run must be at `plan_approved` and this exact
+  // plan (by hash) must be the one approved. Always enforced; the
+  // `planApproved` option can only lower permission afterwards.
+  try {
+    assertPlanApproved(run, plan);
+  } catch (err) {
+    const reason = (err.details && err.details.reason) || "plan_not_approved";
+    updateRun(run.id, { status: "failed", stage: "blocked", failureReason: reason, ...buildFailurePatch(err) }, { runsDir });
+    throw err;
+  }
+  const planApproved = planApprovedOverride !== false;
 
   // 2/3 pre-flight. Guardrails (Phase 3) + credential resolvability (Phase 5)
   // are both checked before a browser is ever launched.

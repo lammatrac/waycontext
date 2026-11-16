@@ -25,6 +25,7 @@
  * `run.outline`/`run.narration`/`run.assembly`/etc. -- only `stage` moves.
  */
 import { getRun, updateRun } from "../orchestrator/runStore.js";
+import { hashPlan } from "../tutorial/planHash.js";
 
 export class ApprovalError extends Error {
   constructor(reason, details = {}) {
@@ -40,6 +41,13 @@ export const APPROVAL_GATES = Object.freeze({
     readyStages: Object.freeze(["outline"]),
     awaitingStage: "awaiting_outline_approval",
     approvedStage: "approved",
+    rejectedStage: "planning",
+  }),
+  plan: Object.freeze({
+    name: "plan",
+    readyStages: Object.freeze(["planned"]),
+    awaitingStage: "awaiting_plan_approval",
+    approvedStage: "plan_approved",
     rejectedStage: "planning",
   }),
   publish: Object.freeze({
@@ -119,6 +127,8 @@ export function approveRun(runId, gateName, options = {}) {
       decision: "approved",
       by: options.approvedBy || null,
       at: new Date().toISOString(),
+      // The plan gate binds the sign-off to the exact plan content reviewed.
+      ...(gate.name === "plan" ? { planHash: run.planHash || null } : {}),
     },
   ];
 
@@ -158,17 +168,46 @@ export function rejectRun(runId, gateName, options = {}) {
 // already `done`, out of this phase's edit scope -- see contracts.md, Phase
 // 9, "Known integration gap").
 
+function latestApproval(run, gateName) {
+  const entries = ((run && run.approvals) || []).filter((a) => a.gate === gateName);
+  return entries.length ? entries[entries.length - 1] : null;
+}
+
 /**
- * Throws ApprovalError unless `run` has cleared the outline-approval gate
- * (`run.stage === "approved"`). Intended for whoever builds the
- * outline -> tutorial-plan.json translation step / wires this into Phase 6's
- * `executeTutorialPlan` (Q-002: sign-off required before any recording).
+ * Throws ApprovalError unless the latest `outline` entry in `run.approvals`
+ * is `approved`. Checks the approval history, not the current stage, so it
+ * still passes once the run has moved on (e.g. `plan_approved`).
  */
 export function assertOutlineApproved(run) {
-  if (!run || run.stage !== APPROVAL_GATES.outline.approvedStage) {
+  const latest = latestApproval(run, APPROVAL_GATES.outline.name);
+  if (!latest || latest.decision !== "approved") {
     throw new ApprovalError("outline_not_approved", {
       runId: run && run.id,
       currentStage: run && run.stage,
+    });
+  }
+}
+
+/**
+ * Throws ApprovalError unless `run` is at `plan_approved` with an approved
+ * latest `plan` approval (`plan_not_approved`), and `plan` hashes to the
+ * `planHash` recorded in that approval (`plan_hash_mismatch`): a plan edited
+ * after sign-off is not the plan a human approved.
+ */
+export function assertPlanApproved(run, plan) {
+  const latest = latestApproval(run, APPROVAL_GATES.plan.name);
+  if (!run || run.stage !== APPROVAL_GATES.plan.approvedStage || !latest || latest.decision !== "approved") {
+    throw new ApprovalError("plan_not_approved", {
+      runId: run && run.id,
+      currentStage: run && run.stage,
+    });
+  }
+  const actual = hashPlan(plan);
+  if (!latest.planHash || actual !== latest.planHash) {
+    throw new ApprovalError("plan_hash_mismatch", {
+      runId: run.id,
+      approvedPlanHash: latest.planHash || null,
+      actualPlanHash: actual,
     });
   }
 }

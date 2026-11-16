@@ -7,6 +7,8 @@ import path from "node:path";
 import { newTutorialPlan } from "../src/tutorial/schema.js";
 import { GuardrailViolation } from "../src/safety/guardrails.js";
 import { CredentialResolutionError } from "../src/secrets/credentialStore.js";
+import { requestApproval, approveRun } from "../src/approval/approvalGate.js";
+import { hashPlan } from "../src/tutorial/planHash.js";
 import { triggerRun, getRun, updateRun } from "../src/orchestrator/runStore.js";
 import { executeTutorialPlan, verifyDesignatedAccount, ExecutionError } from "../src/execution/executor.js";
 import { startLoginFixtureServer } from "./fixtures/loginFixtureServer.js";
@@ -19,12 +21,17 @@ function markFixturesReset(run, runsDir) {
   return updateRun(run.id, { fixturesReset: true, fixturesResetAt: new Date().toISOString() }, { runsDir });
 }
 
-// Phase 9's outline-approval gate's `approvedStage` is literally
-// `"approved"` (contracts.md, Phase 9) -- setting it directly here
-// mirrors `markFixturesReset` above, without going through the full
-// `approveRun`/gate-table machinery a unit test doesn't need.
-function markOutlineApproved(run, runsDir) {
-  return updateRun(run.id, { stage: "approved" }, { runsDir });
+// Approves a run through the real gates: outline approved, then the concrete
+// plan stored on the run (with its hash), requested and approved. Returns the
+// post-approval run record.
+function approveForExecution(run, plan, runsDir) {
+  const opts = { runsDir };
+  updateRun(run.id, { stage: "outline" }, opts);
+  requestApproval(run.id, "outline", opts);
+  approveRun(run.id, "outline", opts);
+  updateRun(run.id, { plan, planHash: hashPlan(plan), stage: "planned" }, opts);
+  requestApproval(run.id, "plan", opts);
+  return approveRun(run.id, "plan", opts);
 }
 
 test("executeTutorialPlan rejects an invalid plan before touching guardrails or a browser", async () => {
@@ -67,12 +74,12 @@ test("executeTutorialPlan refuses to execute when the run's outline has not been
 test("executeTutorialPlan rejects when the run's fixtures have not been reset (Q-008 guardrail)", async () => {
   const runsDir = tempDir("waydocs-runs-");
   let run = triggerRun({ target: "Fixtures not reset" }, { runsDir });
-  run = markOutlineApproved(run, runsDir);
   const plan = newTutorialPlan({
     title: "t",
     language: "en",
     steps: [{ action: "goto", url: "http://127.0.0.1:1/" }],
   });
+  run = approveForExecution(run, plan, runsDir);
 
   await assert.rejects(
     () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"] }),
@@ -88,12 +95,12 @@ test("executeTutorialPlan rejects a goto step whose URL is off the staging allow
   const runsDir = tempDir("waydocs-runs-");
   let run = triggerRun({ target: "Off allowlist" }, { runsDir });
   run = markFixturesReset(run, runsDir);
-  run = markOutlineApproved(run, runsDir);
   const plan = newTutorialPlan({
     title: "t",
     language: "en",
     steps: [{ action: "goto", url: "http://not-allowed.example.com/" }],
   });
+  run = approveForExecution(run, plan, runsDir);
 
   await assert.rejects(
     () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"] }),
@@ -105,7 +112,6 @@ test("executeTutorialPlan rejects when a credentialRef cannot be resolved", asyn
   const runsDir = tempDir("waydocs-runs-");
   let run = triggerRun({ target: "Missing credential" }, { runsDir });
   run = markFixturesReset(run, runsDir);
-  run = markOutlineApproved(run, runsDir);
   const plan = newTutorialPlan({
     title: "t",
     language: "en",
@@ -114,6 +120,7 @@ test("executeTutorialPlan rejects when a credentialRef cannot be resolved", asyn
       { action: "type", target: "Password", credentialRef: "DEFINITELY_MISSING_TEST_REF" },
     ],
   });
+  run = approveForExecution(run, plan, runsDir);
 
   await assert.rejects(
     () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"] }),
@@ -125,16 +132,9 @@ test("executeTutorialPlan refuses a destructive step that is not in an approved 
   const runsDir = tempDir("waydocs-runs-");
   let run = triggerRun({ target: "Destructive without approval" }, { runsDir });
   run = markFixturesReset(run, runsDir);
-  // Outline-approved (needed to clear Phase 10's new gate) but the
-  // destructive-step gate is exercised via an explicit `planApproved:
-  // false` override below -- Phase 6's default derives `planApproved`
-  // from this same `run.stage === "approved"` value (Phase 9's contract),
-  // so once the outline gate is cleared the default alone can no longer
-  // isolate "outline approved" from "plan/destructive-step approved" --
-  // there is no separate plan-approval gate in this system yet. The
-  // override keeps this test asserting Phase 3/6's destructive-step
-  // mechanism specifically, independent of the outline gate.
-  run = markOutlineApproved(run, runsDir);
+  // Fully approved through the real gates; the destructive-step gate is
+  // exercised via an explicit `planApproved: false` override below, which may
+  // only lower permission.
   const plan = newTutorialPlan({
     title: "t",
     language: "en",
@@ -142,6 +142,7 @@ test("executeTutorialPlan refuses a destructive step that is not in an approved 
     // step's click is ever attempted against the (blank) page.
     steps: [{ action: "click", target: "Delete Account" }],
   });
+  run = approveForExecution(run, plan, runsDir);
 
   await assert.rejects(
     () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"], planApproved: false }),
@@ -177,7 +178,6 @@ test("executeTutorialPlan runs a full goto+type(value)+type(credentialRef)+click
   const mediaDir = tempDir("waydocs-media-");
   let run = triggerRun({ target: "Fixture login flow" }, { runsDir });
   run = markFixturesReset(run, runsDir);
-  run = markOutlineApproved(run, runsDir);
 
   process.env.WAYDOCS_AI_CREDENTIAL_FIXTURE_TEST_PASSWORD = "dummy-secret-value";
   t.after(() => delete process.env.WAYDOCS_AI_CREDENTIAL_FIXTURE_TEST_PASSWORD);
@@ -192,6 +192,7 @@ test("executeTutorialPlan runs a full goto+type(value)+type(credentialRef)+click
       { action: "click", target: "Log In" },
     ],
   });
+  run = approveForExecution(run, plan, runsDir);
 
   const result = await executeTutorialPlan(plan, run, {
     runsDir,
@@ -236,7 +237,6 @@ test("executeTutorialPlan treats an unresolvable target as 'changed' and aborts 
   const mediaDir = tempDir("waydocs-media-");
   let run = triggerRun({ target: "Unresolvable target" }, { runsDir });
   run = markFixturesReset(run, runsDir);
-  run = markOutlineApproved(run, runsDir);
 
   const plan = newTutorialPlan({
     title: "Broken plan",
@@ -247,6 +247,7 @@ test("executeTutorialPlan treats an unresolvable target as 'changed' and aborts 
       { action: "click", target: "Log In" }, // must never run
     ],
   });
+  run = approveForExecution(run, plan, runsDir);
 
   await assert.rejects(
     () => executeTutorialPlan(plan, run, { runsDir, mediaDir, allowlist: ["127.0.0.1"], actionTimeoutMs: 300 }),
@@ -270,7 +271,6 @@ test("executeTutorialPlan blocks on a designated-account mismatch before any fur
   const mediaDir = tempDir("waydocs-media-");
   let run = triggerRun({ target: "Wrong account" }, { runsDir });
   run = markFixturesReset(run, runsDir);
-  run = markOutlineApproved(run, runsDir);
 
   const plan = newTutorialPlan({
     title: "Login as wrong account",
@@ -282,6 +282,7 @@ test("executeTutorialPlan blocks on a designated-account mismatch before any fur
       { action: "click", target: "Log In" }, // must never run (unreachable but proves no further steps happen)
     ],
   });
+  run = approveForExecution(run, plan, runsDir);
 
   await assert.rejects(
     () =>
@@ -298,4 +299,50 @@ test("executeTutorialPlan blocks on a designated-account mismatch before any fur
   assert.equal(persisted.status, "failed");
   assert.equal(persisted.stage, "blocked");
   assert.equal(persisted.failureReason, "designated_account_mismatch");
+});
+
+test("executeTutorialPlan blocks when only the outline is approved", async () => {
+  const runsDir = tempDir("waydocs-runs-");
+  let run = triggerRun({ target: "Outline only" }, { runsDir });
+  run = markFixturesReset(run, runsDir);
+  updateRun(run.id, { stage: "outline" }, { runsDir });
+  requestApproval(run.id, "outline", { runsDir });
+  run = approveRun(run.id, "outline", { runsDir });
+  const plan = newTutorialPlan({
+    title: "t",
+    language: "en",
+    steps: [{ action: "goto", url: "http://127.0.0.1:1/" }],
+  });
+  let launched = false;
+  const browserType = { launch: async () => { launched = true; throw new Error("must not launch"); } };
+
+  await assert.rejects(
+    () => executeTutorialPlan(plan, run, { runsDir, allowlist: ["127.0.0.1"], browserType }),
+    (err) => err.details && err.details.reason === "plan_not_approved",
+  );
+
+  assert.equal(launched, false);
+  const persisted = getRun(run.id, { runsDir });
+  assert.equal(persisted.stage, "blocked");
+  assert.equal(persisted.failureReason, "plan_not_approved");
+});
+
+test("executeTutorialPlan blocks when the plan was modified after approval", async () => {
+  const runsDir = tempDir("waydocs-runs-");
+  let run = triggerRun({ target: "Tampered plan" }, { runsDir });
+  run = markFixturesReset(run, runsDir);
+  const plan = newTutorialPlan({
+    title: "t",
+    language: "en",
+    steps: [{ action: "goto", url: "http://127.0.0.1:1/" }],
+  });
+  run = approveForExecution(run, plan, runsDir);
+  const tampered = { ...plan, steps: [{ action: "goto", url: "http://127.0.0.1:2/" }] };
+  const browserType = { launch: async () => { throw new Error("must not launch"); } };
+
+  await assert.rejects(
+    () => executeTutorialPlan(tampered, run, { runsDir, allowlist: ["127.0.0.1"], browserType }),
+    (err) => err.details && err.details.reason === "plan_hash_mismatch",
+  );
+  assert.equal(getRun(run.id, { runsDir }).failureReason, "plan_hash_mismatch");
 });

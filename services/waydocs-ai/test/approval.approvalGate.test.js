@@ -13,7 +13,9 @@ import {
   rejectRun,
   assertOutlineApproved,
   assertPublishApproved,
+  assertPlanApproved,
 } from "../src/approval/approvalGate.js";
+import { hashPlan } from "../src/tutorial/planHash.js";
 
 function tmpRunsDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "waydocs-ai-approval-test-"));
@@ -183,4 +185,81 @@ test("assertPublishApproved throws ApprovalError for a completed, assembled vide
     () => assertPublishApproved(assembled),
     (err) => err instanceof ApprovalError && err.details.reason === "publish_not_approved",
   );
+});
+
+// --- Plan-approval gate bound to plan content ------------------------------
+
+const samplePlan = () => ({
+  title: "t",
+  language: "en",
+  schemaVersion: 1,
+  steps: [{ action: "goto", url: "http://127.0.0.1/a" }],
+});
+
+function runAtPlanned(runsDir, plan = samplePlan()) {
+  const created = triggerRun({ target: "Plan gate" }, { runsDir });
+  updateRun(created.id, { stage: "outline" }, { runsDir });
+  requestApproval(created.id, "outline", { runsDir });
+  approveRun(created.id, "outline", { runsDir });
+  updateRun(created.id, { plan, planHash: hashPlan(plan), stage: "planned" }, { runsDir });
+  return created.id;
+}
+
+test("plan gate: requestApproval requires stage \"planned\"", () => {
+  const runsDir = tmpRunsDir();
+  const created = triggerRun({ target: "Plan gate" }, { runsDir });
+  updateRun(created.id, { stage: "outline" }, { runsDir });
+  assert.throws(
+    () => requestApproval(created.id, "plan", { runsDir }),
+    (err) => err instanceof ApprovalError && err.details.reason === "not_ready_for_approval",
+  );
+  updateRun(created.id, { stage: "planned" }, { runsDir });
+  assert.equal(requestApproval(created.id, "plan", { runsDir }).stage, "awaiting_plan_approval");
+});
+
+test("approveRun plan records planHash", () => {
+  const runsDir = tmpRunsDir();
+  const id = runAtPlanned(runsDir);
+  requestApproval(id, "plan", { runsDir });
+  const run = approveRun(id, "plan", { runsDir });
+  assert.equal(run.stage, "plan_approved");
+  assert.equal(run.approvals.at(-1).planHash, run.planHash);
+});
+
+test("assertPlanApproved passes for the approved plan and assertOutlineApproved still passes at plan_approved", () => {
+  const runsDir = tmpRunsDir();
+  const plan = samplePlan();
+  const id = runAtPlanned(runsDir, plan);
+  requestApproval(id, "plan", { runsDir });
+  const run = approveRun(id, "plan", { runsDir });
+  assert.doesNotThrow(() => assertPlanApproved(run, plan));
+  assert.doesNotThrow(() => assertOutlineApproved(run));
+});
+
+test("assertPlanApproved rejects a modified plan", () => {
+  const runsDir = tmpRunsDir();
+  const plan = samplePlan();
+  const id = runAtPlanned(runsDir, plan);
+  requestApproval(id, "plan", { runsDir });
+  const run = approveRun(id, "plan", { runsDir });
+  plan.steps[0].url = "http://127.0.0.1/other";
+  assert.throws(
+    () => assertPlanApproved(run, plan),
+    (err) => err instanceof ApprovalError && err.details.reason === "plan_hash_mismatch",
+  );
+});
+
+test("assertPlanApproved rejects a run that only cleared the outline gate", () => {
+  const runsDir = tmpRunsDir();
+  const id = runAtPlanned(runsDir);
+  assert.throws(
+    () => assertPlanApproved(getRun(id, { runsDir }), samplePlan()),
+    (err) => err instanceof ApprovalError && err.details.reason === "plan_not_approved",
+  );
+});
+
+test("hashPlan is key-order independent", () => {
+  assert.equal(hashPlan({ a: 1, b: 2 }), hashPlan({ b: 2, a: 1 }));
+  assert.equal(hashPlan({ x: { a: 1, b: [{ c: 1, d: 2 }] } }), hashPlan({ x: { b: [{ d: 2, c: 1 }], a: 1 } }));
+  assert.notEqual(hashPlan({ a: 1 }), hashPlan({ a: 2 }));
 });
