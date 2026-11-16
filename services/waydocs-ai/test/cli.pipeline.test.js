@@ -12,10 +12,18 @@ import { hashPlan } from "../src/tutorial/planHash.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(__dirname, "..", "src", "cli.js");
 
+function cleanEnv() {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (k.startsWith("WAYDOCS_AI_") || k === "OPENAI_API_KEY" || k === "ANTHROPIC_API_KEY") delete env[k];
+  }
+  return env;
+}
+
 // Env-free on purpose: none of the pipeline vars are set, so any test that
 // reaches createPipelineDeps would fail with a config error.
-function cli(args, runsDir) {
-  const env = { ...process.env, WAYDOCS_AI_RUNS_DIR: runsDir };
+function cli(args, runsDir, extraEnv = {}) {
+  const env = { ...cleanEnv(), WAYDOCS_AI_RUNS_DIR: runsDir, ...extraEnv };
   const r = spawnSync("node", [CLI, ...args], { encoding: "utf8", env });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
@@ -135,7 +143,7 @@ test("`advance` on a resumable run without pipeline config exits 1 naming no val
     env: { PATH: process.env.PATH, WAYDOCS_AI_RUNS_DIR: runsDir },
   });
   assert.equal(r.status, 1);
-  assert.ok(r.stderr.length > 0);
+  assert.match(r.stderr, /WAYDOCS_AI_WAYCONTEXT_PROJECT/);
   assert.equal(getRun(created.id, { runsDir }).stage, null);
 });
 
@@ -144,4 +152,62 @@ test("`help` lists the new commands and the plan gate", () => {
   for (const s of ["advance", "show-plan", "--advance", "outline|plan|publish"]) {
     assert.ok(r.out.includes(s), s);
   }
+});
+
+test("bare --reason on reject exits 1 and leaves the run unchanged", () => {
+  const runsDir = tmpDir();
+  const created = triggerRun({ target: "Bare reason" }, { runsDir });
+  updateRun(created.id, { plan: plan(), planHash: hashPlan(plan()), stage: "awaiting_plan_approval" }, { runsDir });
+  const before = getRun(created.id, { runsDir });
+  const r = cli(["reject", created.id, "--gate", "plan", "--reason"], runsDir);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /--reason requires a value/);
+  assert.deepEqual(getRun(created.id, { runsDir }), before);
+});
+
+test("bare --gate exits 1", () => {
+  const runsDir = tmpDir();
+  const created = triggerRun({ target: "Bare gate" }, { runsDir });
+  const r = cli(["approve", created.id, "--gate"], runsDir);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /--gate requires a value/);
+});
+
+test("`reject --gate plan` returns the run to planning", () => {
+  const runsDir = tmpDir();
+  const created = triggerRun({ target: "Reject plan" }, { runsDir });
+  updateRun(created.id, { plan: plan(), planHash: hashPlan(plan()), stage: "awaiting_plan_approval" }, { runsDir });
+  const r = cli(["reject", created.id, "--gate", "plan", "--reason", "too long"], runsDir);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(JSON.parse(r.out).stage, "planning");
+});
+
+test("`run --advance Target --seeds f` keeps Target positional (fails on config, not on target)", () => {
+  const runsDir = tmpDir();
+  const f = path.join(runsDir, "seeds.json");
+  fs.writeFileSync(f, JSON.stringify([{ id: "s1" }]));
+  const r = cli(["run", "--advance", "Target", "--seeds", f], runsDir);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /WAYDOCS_AI_WAYCONTEXT_PROJECT/);
+  assert.doesNotMatch(r.err, /target/i);
+});
+
+test("`run --language` without --seeds still stores the language", () => {
+  const runsDir = tmpDir();
+  const r = cli(["run", "Target", "--language", "vi"], runsDir);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(JSON.parse(r.out).language, "vi");
+});
+
+test("config error names the missing variable and never echoes other env values", () => {
+  const runsDir = tmpDir();
+  const created = triggerRun({ target: "Sentinel" }, { runsDir });
+  const r = cli(["advance", created.id], runsDir, {
+    WAYDOCS_AI_TTS_PROVIDER: "openai",
+    OPENAI_API_KEY: "sentinel-xyz",
+  });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /WAYDOCS_AI_WAYCONTEXT_PROJECT/);
+  assert.ok(!r.err.includes("sentinel-xyz"));
+  assert.ok(!r.out.includes("sentinel-xyz"));
 });

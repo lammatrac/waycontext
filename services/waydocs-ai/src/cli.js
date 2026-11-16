@@ -35,6 +35,9 @@ Commands:
   help                                                 Show this help
 `;
 
+// Flags that are switches; every other flag must be given a value.
+const BOOLEAN_FLAGS = new Set(["advance"]);
+
 function parseFlags(args) {
   const flags = {};
   const positional = [];
@@ -42,11 +45,14 @@ function parseFlags(args) {
     const arg = args[i];
     if (arg.startsWith("--")) {
       const key = arg.slice(2);
-      // A flag with no value (last arg, or followed by another flag) is a bare switch.
-      const next = args[i + 1];
-      if (next === undefined || next.startsWith("--")) {
+      if (BOOLEAN_FLAGS.has(key)) {
+        // A switch takes no value, so the next arg stays positional.
         flags[key] = true;
       } else {
+        const next = args[i + 1];
+        if (next === undefined || next.startsWith("--")) {
+          throw new Error(`--${key} requires a value`);
+        }
         flags[key] = next;
         i++;
       }
@@ -134,9 +140,11 @@ async function runCommand(rest) {
     requestedBy: flags["requested-by"],
     notes: flags.notes,
   });
-  const created = seeds
-    ? updateRun(run.id, { seeds, ...(flags.language ? { language: flags.language } : {}) })
-    : run;
+  const patch = {
+    ...(seeds ? { seeds } : {}),
+    ...(flags.language ? { language: flags.language } : {}),
+  };
+  const created = Object.keys(patch).length ? updateRun(run.id, patch) : run;
   if (!advance) {
     printJson(created);
     return 0;
@@ -205,7 +213,7 @@ export async function main(argv) {
       return guardCommand(() => advanceCommand(rest));
 
     case "show-plan":
-      return showPlanCommand(rest);
+      return guardCommand(() => showPlanCommand(rest));
 
     case "status": {
       const [runId] = rest;
