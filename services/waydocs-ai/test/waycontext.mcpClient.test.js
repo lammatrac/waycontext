@@ -81,3 +81,24 @@ test("works as the generateOutline client", async () => {
   assert.equal(outline.sections.length, 1);
   await client.close();
 });
+
+test("a failed handshake closes the transport before rethrowing", async () => {
+  let closeFinished = false;
+  const transport = {
+    async start() {},
+    async send() {
+      throw new Error("handshake refused");
+    },
+    async close() {
+      // A real stdio transport waits for the spawned server to exit.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      closeFinished = true;
+      this.onclose?.();
+    },
+  };
+  await assert.rejects(
+    () => createWayContextClient({ project: "p", transport }),
+    (err) => err instanceof WayContextClientError && err.tool === "connect" && /handshake refused/.test(err.message),
+  );
+  assert.equal(closeFinished, true, "the half-open connection (and any spawned server) is closed before the error surfaces");
+});

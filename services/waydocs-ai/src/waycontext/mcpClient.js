@@ -25,6 +25,8 @@ export async function createWayContextClient({
   try {
     await mcp.connect(transport ?? new StdioClientTransport({ command, args }));
   } catch (err) {
+    // Close the half-open connection (and any spawned server) before reporting.
+    await mcp.close().catch(() => {});
     throw new WayContextClientError("connect", `failed to connect to WayContext MCP server: ${err.message}`);
   }
 

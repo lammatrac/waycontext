@@ -67,7 +67,7 @@ test("requestApproval is idempotent when the run is already awaiting that gate's
   assert.equal(getRun(created.id, { runsDir }).stage, "awaiting_outline_approval");
 });
 
-test("approveRun moves an awaiting outline-gate run to stage \"approved\" -- must match Phase 6's literal default", () => {
+test("approveRun moves an awaiting outline-gate run to stage \"approved\" (outline sign-off only; execution still needs the plan gate)", () => {
   const runsDir = tmpRunsDir();
   const created = triggerRun({ target: "Deleting a post" }, { runsDir });
   updateRun(created.id, { stage: "outline" }, { runsDir });

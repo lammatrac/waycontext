@@ -202,6 +202,8 @@ test("invalid config is rejected up front without calling the provider", async (
     { credentialRefs: "ADMIN_PASSWORD" },
     { language: "" },
     { language: undefined },
+    { language: "x" },
+    { language: " v " },
     { stagingBaseUrl: "not a url" },
   ];
   for (const extra of bad) {
@@ -364,4 +366,37 @@ test("no credential value ever reaches the Anthropic client, including retry fee
     if (previous === undefined) delete process.env.WAYDOCS_AI_CREDENTIAL_ADMIN_PASSWORD;
     else process.env.WAYDOCS_AI_CREDENTIAL_ADMIN_PASSWORD = previous;
   }
+});
+
+test("anthropic provider requires a non-empty narration on every step, so a missing one is retried with feedback", async () => {
+  const noNarration = validPlan();
+  delete noNarration.steps[1].narration;
+  const blankNarration = validPlan();
+  blankNarration.steps[2].narration = "   ";
+  for (const bad of [noNarration, blankNarration]) {
+    const client = fakeClient(textResponse("end_turn", JSON.stringify(bad)));
+    const result = await createAnthropicPlanProvider({ client }).proposePlan({ system: "S", prompt: "P" });
+    assert.match(result.invalid, /narration/);
+  }
+
+  const calls = [];
+  const responses = [
+    textResponse("end_turn", JSON.stringify(noNarration)),
+    textResponse("end_turn", JSON.stringify(validPlan())),
+  ];
+  const client = { beta: { messages: { async create(params) { calls.push(params); return responses.shift(); } } } };
+  const plan = await planFromOutline(outline, baseOptions(createAnthropicPlanProvider({ client })));
+  assert.equal(calls.length, 2, "the narration-less attempt was retried");
+  assert.match(JSON.stringify(calls[1].messages), /narration/, "with feedback naming the missing narration");
+  assert.equal(plan.steps[1].narration, "Nhập mật khẩu.");
+
+  const schema = JSON.stringify(calls[0].output_config.format.schema);
+  assert.ok(schema.includes('"narration"'));
+  const goto = calls[0].output_config.format.schema;
+  assert.ok(JSON.stringify(goto).match(/"required":\[[^\]]*"narration"/), "narration is required in the JSON schema");
+});
+
+test("planner prompt says every step needs a non-empty narration", () => {
+  const { system } = buildPlannerPrompt(outline, { language: "vi", stagingBaseUrl: STAGING });
+  assert.match(system, /every step must have a non-empty `narration`/i);
 });

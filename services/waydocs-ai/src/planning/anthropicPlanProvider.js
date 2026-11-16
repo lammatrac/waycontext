@@ -23,15 +23,21 @@ import * as z from "zod/v4";
 export const DEFAULT_PLAN_MODEL = "claude-opus-5-5";
 export const SERVER_SIDE_FALLBACK_BETA = "server-side-fallback-2026-07-01";
 
+// Narration is required and non-empty on every step (Q-005): a missing one
+// would otherwise fall back to generic English narration in a video of
+// another language, so it is an invalid attempt the planner retries with
+// feedback instead.
+const narrationSchema = z.string().regex(/\S/, "narration must be a non-empty sentence");
+
 const llmStepSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("goto"), url: z.string(), narration: z.string().optional() }),
-  z.object({ action: z.literal("click"), target: z.string(), narration: z.string().optional() }),
+  z.object({ action: z.literal("goto"), url: z.string(), narration: narrationSchema }),
+  z.object({ action: z.literal("click"), target: z.string(), narration: narrationSchema }),
   z.object({
     action: z.literal("type"),
     target: z.string(),
     value: z.string().optional(),
     credentialRef: z.string().optional(),
-    narration: z.string().optional(),
+    narration: narrationSchema,
   }),
 ]);
 

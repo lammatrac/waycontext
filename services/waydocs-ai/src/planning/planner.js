@@ -59,7 +59,7 @@ export function buildPlannerPrompt(outline, { language, stagingBaseUrl, credenti
     "- click: requires `target`, the visible text of the element, taken from the workflow's sourceText.",
     "- type: requires `target` (the visible label/text of the field, from the workflow's sourceText) and exactly one of `value` or `credentialRef`.",
     "  For any secret (password, token, key) use `credentialRef` with one of the listed credential ref names; never write a secret literally.",
-    `Each step carries a short \`narration\` sentence written in the language "${language}".`,
+    `Every step must have a non-empty \`narration\`: a short sentence written in the language "${language}".`,
     `Set \`language\` to "${language}".`,
     "Do not add delete, publish or payment actions unless the outline explicitly asks for them.",
   ].join("\n");
@@ -100,8 +100,13 @@ function isNonEmptyString(value) {
   return typeof value === "string" && value.trim() !== "";
 }
 
+// A language code is at least 2 characters ("vi", "en", "pt-BR").
+function isLanguageCode(value) {
+  return typeof value === "string" && value.trim().length >= 2;
+}
+
 function validateConfig({ language, stagingBaseUrl, credentialRefs }) {
-  if (!isNonEmptyString(language)) {
+  if (!isLanguageCode(language)) {
     throw new PlanningError("invalid_config", { field: "language" });
   }
   let origin;
