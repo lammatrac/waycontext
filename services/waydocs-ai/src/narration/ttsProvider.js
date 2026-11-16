@@ -50,7 +50,7 @@ const NUM_CHANNELS = 1;
  * mock — good enough for downstream tooling (Phase 8's FFmpeg mux) to
  * treat as a real audio track while this phase has no real TTS backend.
  */
-function writeSilentWavFile(filePath, durationMs) {
+export function writeSilentWavFile(filePath, durationMs) {
   const numSamples = Math.max(1, Math.round((durationMs / 1000) * SAMPLE_RATE));
   const byteRate = (SAMPLE_RATE * NUM_CHANNELS * BITS_PER_SAMPLE) / 8;
   const blockAlign = (NUM_CHANNELS * BITS_PER_SAMPLE) / 8;
