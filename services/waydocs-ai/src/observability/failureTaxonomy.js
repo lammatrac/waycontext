@@ -48,6 +48,7 @@ export const FAILURE_TAXONOMY = Object.freeze({
   ApprovalError: { source: "approval/approvalGate.js", phase: 9 },
   FixtureResetError: { source: "safety/fixtureReset.js", phase: 10 },
   ReplanTriggerError: { source: "execution/replanTrigger.js", phase: 10 },
+  PlanningError: { source: "planning/planner.js", phase: null },
 });
 
 /**
