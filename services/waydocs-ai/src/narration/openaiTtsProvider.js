@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 import { TtsSynthesisError } from "./ttsProvider.js";
 import { probeDurationMs } from "./audioProbe.js";
@@ -17,12 +18,19 @@ export const DEFAULT_OPENAI_TTS_MODEL = "gpt-4o-mini-tts";
 export const DEFAULT_OPENAI_TTS_VOICE = "alloy";
 
 const DEFAULT_OUTPUT_DIR = path.join(
-  path.dirname(new URL(import.meta.url).pathname),
+  path.dirname(fileURLToPath(import.meta.url)),
   "..",
   "..",
   ".media",
   "narration",
 );
+
+function transportError(err) {
+  if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+    return new TtsSynthesisError("provider_timeout");
+  }
+  return new TtsSynthesisError("provider_network_error", { cause: err?.name || "Error" });
+}
 
 export function createOpenAiTtsProvider({
   apiKey = process.env.OPENAI_API_KEY,
@@ -32,6 +40,7 @@ export function createOpenAiTtsProvider({
   fetchImpl = globalThis.fetch,
   probe = probeDurationMs,
   outputDir: defaultOutputDir,
+  timeoutMs = 60000,
 } = {}) {
   return {
     async synthesizeSpeech(text, options = {}) {
@@ -57,23 +66,41 @@ export function createOpenAiTtsProvider({
             "Content-Type": "application/json",
           },
           body: JSON.stringify({ model, voice, input: text, response_format: "mp3" }),
+          signal: AbortSignal.timeout(timeoutMs),
         });
       } catch (err) {
-        throw new TtsSynthesisError("provider_network_error", { cause: err?.name || "Error" });
+        throw transportError(err);
       }
       if (!response.ok) {
         throw new TtsSynthesisError("provider_http_error", { status: response.status });
       }
 
-      const bytes = Buffer.from(await response.arrayBuffer());
+      let bytes;
+      try {
+        bytes = Buffer.from(await response.arrayBuffer());
+      } catch (err) {
+        throw transportError(err);
+      }
       if (bytes.length === 0) {
         throw new TtsSynthesisError("empty_audio");
       }
-      fs.mkdirSync(outputDir, { recursive: true });
       const audioPath = path.join(outputDir, `${randomUUID()}.mp3`);
-      fs.writeFileSync(audioPath, bytes);
+      try {
+        fs.mkdirSync(outputDir, { recursive: true });
+        fs.writeFileSync(audioPath, bytes);
+      } catch (err) {
+        throw new TtsSynthesisError("audio_write_failed", { cause: err?.code || "Error" });
+      }
 
-      const durationMs = await probe(audioPath);
+      let durationMs;
+      try {
+        durationMs = await probe(audioPath);
+      } catch (err) {
+        fs.rmSync(audioPath, { force: true });
+        throw err instanceof TtsSynthesisError
+          ? err
+          : new TtsSynthesisError("probe_failed", { cause: err?.code || err?.name || "Error" });
+      }
       return { audioPath, durationMs, language, voice };
     },
   };

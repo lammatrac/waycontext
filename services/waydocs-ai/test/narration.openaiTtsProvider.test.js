@@ -89,6 +89,7 @@ test("HTTP 429 throws provider_http_error without leaking the key", async () => 
       assert.equal(err.details.status, 429);
       assert.ok(!err.message.includes(API_KEY));
       assert.ok(!JSON.stringify(err.details).includes(API_KEY));
+      assert.ok(!String(err.stack).includes(API_KEY));
       return true;
     },
   );
@@ -98,4 +99,83 @@ test("empty text and missing language are rejected", async () => {
   const provider = createOpenAiTtsProvider({ apiKey: API_KEY, fetchImpl: okFetch([]), probe: async () => 1 });
   await assert.rejects(() => provider.synthesizeSpeech(" ", { language: "en" }), (e) => e.details.reason === "empty_text");
   await assert.rejects(() => provider.synthesizeSpeech("hi", {}), (e) => e.details.reason === "missing_language");
+});
+
+const synth = (opts, dir = tmpDir()) =>
+  createOpenAiTtsProvider({ apiKey: API_KEY, probe: async () => 1, ...opts }).synthesizeSpeech("hi", {
+    language: "en",
+    outputDir: dir,
+  });
+const reason = (r) => (e) => e instanceof TtsSynthesisError && e.details.reason === r;
+
+test("fetch rejection -> provider_network_error", async () => {
+  await assert.rejects(() => synth({ fetchImpl: async () => { throw new TypeError("boom"); } }), reason("provider_network_error"));
+});
+
+test("arrayBuffer rejection -> provider_network_error", async () => {
+  const fetchImpl = async () => ({ ok: true, status: 200, arrayBuffer: async () => { throw new Error("reset"); } });
+  await assert.rejects(() => synth({ fetchImpl }), reason("provider_network_error"));
+});
+
+test("0-byte body -> empty_audio", async () => {
+  await assert.rejects(() => synth({ fetchImpl: async () => new Response(Buffer.alloc(0), { status: 200 }) }), reason("empty_audio"));
+});
+
+test("probe failure -> probe_failed and the mp3 is removed", async () => {
+  const dir = tmpDir();
+  await assert.rejects(
+    () => synth({ fetchImpl: okFetch([]), probe: async () => { throw new Error("bad"); } }, dir),
+    reason("probe_failed"),
+  );
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("unwritable output dir -> audio_write_failed", async () => {
+  const dir = tmpDir();
+  const file = path.join(dir, "f");
+  fs.writeFileSync(file, "x");
+  await assert.rejects(() => synth({ fetchImpl: okFetch([]) }, path.join(file, "sub")), reason("audio_write_failed"));
+});
+
+test("timeout -> provider_timeout", async () => {
+  const fetchImpl = (url, init) =>
+    new Promise((_, reject) => {
+      init.signal.addEventListener("abort", () => reject(init.signal.reason));
+    });
+  // AbortSignal.timeout timers are unref'd; keep the loop alive for the test.
+  const keepAlive = setTimeout(() => {}, 2000);
+  try {
+    await assert.rejects(() => synth({ fetchImpl, timeoutMs: 20 }), reason("provider_timeout"));
+  } finally {
+    clearTimeout(keepAlive);
+  }
+});
+
+test("request has bearer auth and the expected body", async () => {
+  const calls = [];
+  await synth({ fetchImpl: okFetch(calls), model: "m-x" });
+  assert.equal(calls[0].init.headers.Authorization, `Bearer ${API_KEY}`);
+  assert.equal(calls[0].init.method, "POST");
+  const body = JSON.parse(calls[0].init.body);
+  assert.deepEqual(body, { model: "m-x", voice: "alloy", input: "hi", response_format: "mp3" });
+});
+
+test("OPENAI_API_KEY env is the default key", async () => {
+  const prev = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-from-env";
+  try {
+    const calls = [];
+    const provider = createOpenAiTtsProvider({ fetchImpl: okFetch(calls), probe: async () => 1 });
+    await provider.synthesizeSpeech("hi", { language: "en", outputDir: tmpDir() });
+    assert.equal(calls[0].init.headers.Authorization, "Bearer sk-from-env");
+  } finally {
+    if (prev === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prev;
+  }
+});
+
+test("probeDurationMs on a non-audio file -> probe_failed", { skip: !hasFfprobe && "ffprobe not installed" }, async () => {
+  const f = path.join(tmpDir(), "x.txt");
+  fs.writeFileSync(f, "not audio");
+  await assert.rejects(() => probeDurationMs(f), reason("probe_failed"));
 });

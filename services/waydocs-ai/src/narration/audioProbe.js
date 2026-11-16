@@ -19,11 +19,11 @@ export async function probeDurationMs(audioPath, { ffprobePath = "ffprobe" } = {
       audioPath,
     ]));
   } catch (err) {
-    throw new TtsSynthesisError("probe_failed", { cause: err.code || err.message });
+    throw new TtsSynthesisError("probe_failed", { cause: String(err.code ?? "ffprobe_error") });
   }
   const seconds = Number.parseFloat(String(stdout).trim());
   if (!Number.isFinite(seconds) || seconds <= 0) {
-    throw new TtsSynthesisError("probe_failed", { output: String(stdout).trim().slice(0, 100) });
+    throw new TtsSynthesisError("probe_failed", { cause: "invalid_duration" });
   }
   return Math.round(seconds * 1000);
 }
