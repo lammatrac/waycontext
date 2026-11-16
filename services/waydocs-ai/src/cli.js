@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import { triggerRun, getRun, listRuns, updateRun } from "./orchestrator/runStore.js";
 import { advanceRun } from "./orchestrator/pipeline.js";
+import { retryRun } from "./orchestrator/retry.js";
 import { createPipelineDeps } from "./orchestrator/deps.js";
 import { requestApproval, approveRun, rejectRun } from "./approval/approvalGate.js";
 import { resetFixtures } from "./safety/fixtureReset.js";
@@ -22,6 +23,9 @@ Commands:
                                                         (requires --seeds, a JSON array of seed entries)
   advance <runId>                                      Resume a run until a gate, completion or a block
                                                         (exit 0 waiting/done, 2 blocked, 1 error)
+  retry <runId>                                        Move a failed, blocked or interrupted run back to
+                                                        the stage it failed in (never past an uncleared gate);
+                                                        then run \`advance\`. A "changed" run needs \`replan\`.
   show-plan <runId>                                    Print the run's plan and planHash for review
   status <runId>                                      Print one run as JSON
   list                                                 Print every run as JSON
@@ -66,6 +70,9 @@ function parseFlags(args) {
 function printJson(data) {
   console.log(JSON.stringify(data, null, 2));
 }
+
+// Stages a stage module leaves behind when it records its own failure.
+const FAILURE_STAGES = new Set(["blocked", "changed", "failed"]);
 
 // Stages from which `advance` has work to do (and so needs pipeline deps).
 const RESUMABLE_STAGES = new Set([
@@ -127,6 +134,17 @@ async function advanceWithDeps(runId, opts) {
   }
 }
 
+// A language code is at least 2 characters ("vi", "en", "pt-BR"); checked
+// before any run exists, so a typo never reaches a paid LLM call.
+function readLanguageFlag(flags) {
+  if (!("language" in flags)) return undefined;
+  const language = String(flags.language).trim();
+  if (language.length < 2) {
+    throw new Error("--language must be a language code of at least 2 characters (e.g. vi, en)");
+  }
+  return language;
+}
+
 async function runCommand(rest) {
   const { flags, positional } = parseFlags(rest);
   const advance = "advance" in flags;
@@ -134,22 +152,42 @@ async function runCommand(rest) {
     console.error("run --advance requires --seeds <file.json>");
     return 1;
   }
+  const language = readLanguageFlag(flags);
   const seeds = flags.seeds ? readSeedsFile(flags.seeds) : undefined;
-  const run = triggerRun({
-    target: positional[0],
-    requestedBy: flags["requested-by"],
-    notes: flags.notes,
-  });
-  const patch = {
-    ...(seeds ? { seeds } : {}),
-    ...(flags.language ? { language: flags.language } : {}),
-  };
-  const created = Object.keys(patch).length ? updateRun(run.id, patch) : run;
-  if (!advance) {
-    printJson(created);
-    return 0;
+
+  // With --advance, build (and validate) the pipeline deps before creating the
+  // run, so a config error never leaves an orphan run behind.
+  const deps = advance ? await createPipelineDeps() : null;
+  try {
+    const run = triggerRun({
+      target: positional[0],
+      requestedBy: flags["requested-by"],
+      notes: flags.notes,
+    });
+    const patch = {
+      ...(seeds ? { seeds } : {}),
+      ...(language ? { language } : {}),
+    };
+    const created = Object.keys(patch).length ? updateRun(run.id, patch) : run;
+    if (!advance) {
+      printJson(created);
+      return 0;
+    }
+
+    let result;
+    try {
+      result = await advanceRun(run.id, deps, { seeds });
+    } catch (err) {
+      console.error(`run ${run.id} created; resume with: waydocs-ai advance ${run.id}`);
+      throw err;
+    }
+    if (result.blocked) {
+      console.error(`run ${run.id} blocked; once the cause is fixed, resume with: waydocs-ai retry ${run.id}`);
+    }
+    return report(result);
+  } finally {
+    if (deps) await deps.close();
   }
-  return report(await advanceWithDeps(run.id, { seeds }));
 }
 
 async function advanceCommand(rest) {
@@ -165,12 +203,24 @@ async function advanceCommand(rest) {
   }
   const stage = run.stage ?? null;
   if (!RESUMABLE_STAGES.has(stage)) {
-    // Gate-waiting, published, blocked, changed or unknown: nothing to run.
+    // Gate-waiting, published, failed or in-flight/unknown: nothing to run.
+    // Mirrors advanceRun, without building deps.
     if (stage in WAITING_ON_BY_STAGE) return report({ run, waitingOn: WAITING_ON_BY_STAGE[stage] });
     if (stage === "published") return report({ run, done: true });
-    return report({ run, blocked: run.failureReason ?? stage });
+    if (FAILURE_STAGES.has(stage)) return report({ run, blocked: run.failureReason ?? stage });
+    return report({ run, blocked: "interrupted" });
   }
   return report(await advanceWithDeps(runId));
+}
+
+function retryCommand(rest) {
+  const [runId] = rest;
+  if (!runId) {
+    console.error("retry requires a run id");
+    return 1;
+  }
+  printJson(retryRun(runId));
+  return 0;
 }
 
 function showPlanCommand(rest) {
@@ -214,6 +264,9 @@ export async function main(argv) {
 
     case "show-plan":
       return guardCommand(() => showPlanCommand(rest));
+
+    case "retry":
+      return guardCommand(() => retryCommand(rest));
 
     case "status": {
       const [runId] = rest;

@@ -10,7 +10,8 @@
  * recorded on the run is returned as `{ run, blocked: <failureReason> }`, and
  * a run left at an in-flight or unknown stage returns `blocked: "interrupted"`
  * without any write. Only unexpected errors (unknown run, usage errors)
- * throw.
+ * throw. Every recorded failure also stores `failedAtStage`, the stage being
+ * run when it failed, so `retryRun` (retry.js) knows where to re-enter.
  */
 import { APPROVAL_GATES, requestApproval } from "../approval/approvalGate.js";
 import { runAssemblyStage } from "../assembly/assemblyStage.js";
@@ -35,29 +36,45 @@ function loadRun(runId, opts) {
   return run;
 }
 
-function block(runId, failureReason, err, opts) {
+// `failedAtStage` is the stage advanceRun was running when it failed; `retry`
+// uses it to pick where to re-enter (R18). The stage before outline is null,
+// recorded as "planning".
+function failedAt(stage) {
+  return stage ?? "planning";
+}
+
+function block(runId, stage, failureReason, err, opts) {
   return updateRun(
     runId,
-    { status: "failed", stage: "blocked", failureReason, ...(err ? buildFailurePatch(err) : {}) },
+    {
+      status: "failed",
+      stage: "blocked",
+      failureReason,
+      failedAtStage: failedAt(stage),
+      ...(err ? buildFailurePatch(err) : {}),
+    },
     opts,
   );
 }
 
 /**
- * Runs one stage. If it throws, re-reads the run: a failure the stage already
- * recorded is kept as is; otherwise the run is blocked with `failureReason`.
+ * Runs one stage (`stage` is the run stage being processed). If it throws,
+ * re-reads the run: a failure the stage already recorded is kept as is, with
+ * `failedAtStage` added; otherwise the run is blocked with `failureReason`.
  * Returns `{ failed: run }` on failure, `{}` on success. Errors that leave no
  * run to record on (e.g. the run vanished) are rethrown.
  */
-async function runStage(runId, failureReason, opts, fn) {
+async function runStage(runId, stage, failureReason, opts, fn) {
   try {
     await fn();
     return {};
   } catch (err) {
     const run = getRun(runId, opts);
     if (!run) throw err;
-    if (FAILURE_STAGES.has(run.stage)) return { failed: run };
-    return { failed: block(runId, failureReason, err, opts) };
+    if (FAILURE_STAGES.has(run.stage)) {
+      return { failed: updateRun(runId, { failedAtStage: failedAt(stage) }, opts) };
+    }
+    return { failed: block(runId, stage, failureReason, err, opts) };
   }
 }
 
@@ -96,7 +113,7 @@ export async function advanceRun(runId, deps = {}, { seeds } = {}) {
       }
       const effectiveSeeds = seeds ?? run.seeds;
       seeds = undefined; // persisted once; later loop iterations use the stored copy
-      const { failed } = await runStage(runId, "outline_failed", opts, () =>
+      const { failed } = await runStage(runId, stage, "outline_failed", opts, () =>
         runOutlineStage(runId, effectiveSeeds, { client: deps.wayContext, runsDir: deps.runsDir }),
       );
       if (failed) return blockedResult(failed);
@@ -105,7 +122,7 @@ export async function advanceRun(runId, deps = {}, { seeds } = {}) {
 
     if (stage === "outline") {
       if (!run.outline || !Array.isArray(run.outline.sections) || run.outline.sections.length === 0) {
-        return blockedResult(block(runId, "outline_empty", null, opts));
+        return blockedResult(block(runId, stage, "outline_empty", null, opts));
       }
       requestApproval(runId, "outline", opts);
       continue;
@@ -117,9 +134,9 @@ export async function advanceRun(runId, deps = {}, { seeds } = {}) {
         const err = new Error(
           "no tutorial language: set it on the run or configure WAYDOCS_AI_LANGUAGE before planning",
         );
-        return blockedResult(block(runId, "language_not_configured", err, opts));
+        return blockedResult(block(runId, stage, "language_not_configured", err, opts));
       }
-      const { failed } = await runStage(runId, "planning_failed", opts, () =>
+      const { failed } = await runStage(runId, stage, "planning_failed", opts, () =>
         runPlanningStage(runId, {
           provider: deps.planProvider,
           language,
@@ -140,13 +157,13 @@ export async function advanceRun(runId, deps = {}, { seeds } = {}) {
 
     if (stage === APPROVAL_GATES.plan.approvedStage) {
       // Q-008: fresh fixtures before every execution, including a re-run.
-      const reset = await runStage(runId, "fixture_reset_failed", opts, () =>
+      const reset = await runStage(runId, stage, "fixture_reset_failed", opts, () =>
         resetFixtures(runId, { runsDir: deps.runsDir, runner: deps.fixtureResetRunner }),
       );
       if (reset.failed) return blockedResult(reset.failed);
 
       const ready = loadRun(runId, opts);
-      const { failed } = await runStage(runId, "execution_failed", opts, () =>
+      const { failed } = await runStage(runId, stage, "execution_failed", opts, () =>
         executeTutorialPlan(ready.plan, ready, {
           allowlist: deps.allowlist,
           credentialStore: deps.credentialStore,
@@ -161,7 +178,7 @@ export async function advanceRun(runId, deps = {}, { seeds } = {}) {
     }
 
     if (stage === "executed") {
-      const { failed } = await runStage(runId, "narration_failed", opts, () =>
+      const { failed } = await runStage(runId, stage, "narration_failed", opts, () =>
         runNarrationStage(runId, run.plan, {
           provider: deps.ttsProvider,
           runsDir: deps.runsDir,
@@ -174,7 +191,7 @@ export async function advanceRun(runId, deps = {}, { seeds } = {}) {
     }
 
     if (stage === "narrated") {
-      const { failed } = await runStage(runId, "assembly_failed", opts, () =>
+      const { failed } = await runStage(runId, stage, "assembly_failed", opts, () =>
         runAssemblyStage(runId, {
           runsDir: deps.runsDir,
           mediaDir: deps.mediaDir,

@@ -4,9 +4,10 @@
  * or missing variable in its error without ever echoing its value.
  */
 import { createAnthropicPlanProvider, DEFAULT_PLAN_MODEL } from "../planning/anthropicPlanProvider.js";
-import { createOpenAiTtsProvider } from "../narration/openaiTtsProvider.js";
+import { createOpenAiTtsProvider as defaultCreateOpenAiTtsProvider } from "../narration/openaiTtsProvider.js";
 import { createLocalTtsProvider } from "../narration/ttsProvider.js";
 import { createShellResetRunner } from "../safety/fixtureReset.js";
+import { isStagingUrl } from "../safety/guardrails.js";
 import { createEnvCredentialStore, isValidCredentialRef } from "../secrets/credentialStore.js";
 import { createWayContextClient as defaultCreateWayContextClient } from "../waycontext/mcpClient.js";
 
@@ -69,6 +70,36 @@ export function parseCredentialRefs(str) {
   return refs;
 }
 
+/**
+ * Parses `WAYDOCS_AI_TTS_VOICES` ("vi=nova,en=alloy") into
+ * `{ [language]: voice }`. Unset/empty means `{}`. A malformed or duplicate
+ * entry is a config error identified by position only.
+ */
+export function parseTtsVoices(str) {
+  if (!isSet(str)) return {};
+  const voices = {};
+  str.split(",").forEach((rawEntry, index) => {
+    const entry = rawEntry.trim();
+    if (!entry) return;
+    const position = index + 1;
+    const eq = entry.indexOf("=");
+    const language = eq === -1 ? "" : entry.slice(0, eq).trim();
+    const voice = eq === -1 ? "" : entry.slice(eq + 1).trim();
+    if (!language || !voice) {
+      throw new PipelineConfigError(`WAYDOCS_AI_TTS_VOICES entry ${position} is malformed (expected LANG=VOICE)`);
+    }
+    if (Object.hasOwn(voices, language)) {
+      throw new PipelineConfigError(`WAYDOCS_AI_TTS_VOICES entry ${position} is a duplicate language`);
+    }
+    voices[language] = voice;
+  });
+  return voices;
+}
+
+function parseArgs(str) {
+  return isSet(str) ? str.trim().split(/\s+/) : [];
+}
+
 function parseAllowlist(str) {
   if (!isSet(str)) return [];
   return str
@@ -87,9 +118,12 @@ function isHttpUrl(value) {
 }
 
 /**
- * `env` defaults to `process.env`. `factories` lets tests replace the
- * WayContext connection and the plan provider:
- * `{ createWayContextClient?, createPlanProvider? }`.
+ * `env` defaults to `process.env`. `factories` lets callers replace the
+ * WayContext connection, the plan and OpenAI TTS providers, and the fixture
+ * reset runner:
+ * `{ createWayContextClient?, createPlanProvider?, createOpenAiTtsProvider?, fixtureResetRunner? }`.
+ * Without a `fixtureResetRunner`, `WAYDOCS_AI_FIXTURE_RESET_CMD` is required
+ * (Q-008: no execution without a fixture reset).
  * Returns PipelineDeps plus `close()`, which closes the WayContext client and
  * swallows close errors.
  */
@@ -97,12 +131,15 @@ export async function createPipelineDeps(env = process.env, factories = {}) {
   const {
     createWayContextClient = defaultCreateWayContextClient,
     createPlanProvider = createAnthropicPlanProvider,
+    createOpenAiTtsProvider = defaultCreateOpenAiTtsProvider,
+    fixtureResetRunner,
   } = factories;
 
   const ttsProviderName = isSet(env.WAYDOCS_AI_TTS_PROVIDER) ? env.WAYDOCS_AI_TTS_PROVIDER.trim() : "local";
 
   const required = ["WAYDOCS_AI_WAYCONTEXT_PROJECT", "WAYDOCS_AI_STAGING_BASE_URL"];
   if (ttsProviderName === "openai") required.push("OPENAI_API_KEY");
+  if (!fixtureResetRunner) required.push("WAYDOCS_AI_FIXTURE_RESET_CMD");
   const missing = required.filter((name) => !isSet(env[name]));
   if (missing.length) {
     throw new PipelineConfigError(`missing required environment variable(s): ${missing.join(", ")}`);
@@ -122,17 +159,32 @@ export async function createPipelineDeps(env = process.env, factories = {}) {
       "WAYDOCS_AI_STAGING_ALLOWLIST must list at least one staging host (comma-separated); nothing can run without it",
     );
   }
+  if (!isStagingUrl(stagingBaseUrl, allowlist)) {
+    throw new PipelineConfigError(
+      "WAYDOCS_AI_STAGING_BASE_URL's host is not on WAYDOCS_AI_STAGING_ALLOWLIST; the planner could only produce refused targets",
+    );
+  }
+  const ttsVoices = parseTtsVoices(env.WAYDOCS_AI_TTS_VOICES);
 
   const planProvider = createPlanProvider({
     model: isSet(env.WAYDOCS_AI_PLANNER_MODEL) ? env.WAYDOCS_AI_PLANNER_MODEL.trim() : DEFAULT_PLAN_MODEL,
   });
   const ttsProvider =
-    ttsProviderName === "openai" ? createOpenAiTtsProvider({ apiKey: env.OPENAI_API_KEY }) : createLocalTtsProvider();
+    ttsProviderName === "openai"
+      ? createOpenAiTtsProvider({
+          apiKey: env.OPENAI_API_KEY,
+          ...(isSet(env.WAYDOCS_AI_TTS_MODEL) ? { model: env.WAYDOCS_AI_TTS_MODEL.trim() } : {}),
+          ...(isSet(env.WAYDOCS_AI_TTS_VOICE) ? { defaultVoice: env.WAYDOCS_AI_TTS_VOICE.trim() } : {}),
+          voicesByLanguage: ttsVoices,
+        })
+      : createLocalTtsProvider();
 
   // Connect last, so a config error never leaves a spawned server behind.
   const wayContext = await createWayContextClient({
     project: env.WAYDOCS_AI_WAYCONTEXT_PROJECT.trim(),
     command: isSet(env.WAYDOCS_AI_WAYCONTEXT_CMD) ? env.WAYDOCS_AI_WAYCONTEXT_CMD.trim() : DEFAULT_WAYCONTEXT_COMMAND,
+    // Optional, whitespace-separated (no quoting): e.g. a script path for `node`.
+    args: parseArgs(env.WAYDOCS_AI_WAYCONTEXT_ARGS),
   });
 
   return {
@@ -146,9 +198,7 @@ export async function createPipelineDeps(env = process.env, factories = {}) {
     language: isSet(env.WAYDOCS_AI_LANGUAGE) ? env.WAYDOCS_AI_LANGUAGE.trim() : undefined,
     runsDir: isSet(env.WAYDOCS_AI_RUNS_DIR) ? env.WAYDOCS_AI_RUNS_DIR.trim() : undefined,
     mediaDir: isSet(env.WAYDOCS_AI_MEDIA_DIR) ? env.WAYDOCS_AI_MEDIA_DIR.trim() : undefined,
-    fixtureResetRunner: isSet(env.WAYDOCS_AI_FIXTURE_RESET_CMD)
-      ? createShellResetRunner(env.WAYDOCS_AI_FIXTURE_RESET_CMD)
-      : undefined,
+    fixtureResetRunner: fixtureResetRunner ?? createShellResetRunner(env.WAYDOCS_AI_FIXTURE_RESET_CMD),
     async close() {
       try {
         await wayContext.close();

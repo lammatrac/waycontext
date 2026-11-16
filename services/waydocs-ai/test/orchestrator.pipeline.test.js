@@ -9,8 +9,12 @@ import { approveRun, rejectRun, requestApproval } from "../src/approval/approval
 import { createFakePlanProvider } from "../src/planning/planner.js";
 import { createLocalTtsProvider } from "../src/narration/ttsProvider.js";
 import { advanceRun } from "../src/orchestrator/pipeline.js";
-import { createPipelineDeps, parseCredentialRefs } from "../src/orchestrator/deps.js";
+import { createPipelineDeps, parseCredentialRefs, parseTtsVoices } from "../src/orchestrator/deps.js";
+import { retryRun } from "../src/orchestrator/retry.js";
+import { createEnvCredentialStore } from "../src/secrets/credentialStore.js";
 import { startLoginFixtureServer } from "./fixtures/loginFixtureServer.js";
+import { hashPlan } from "../src/tutorial/planHash.js";
+import { validateTutorialPlan } from "../src/tutorial/schema.js";
 
 function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -88,13 +92,36 @@ function trackingBrowserType() {
   };
 }
 
-test("advanceRun: happy path stops at each gate in order", async (t) => {
+// The happy-path plan also types a credential, so masking and credential
+// binding run end to end.
+function loginPlanWithCredential(baseUrl) {
+  const plan = loginPlan(baseUrl);
+  plan.steps.splice(2, 0, {
+    action: "type",
+    target: "Password",
+    credentialRef: "FIXTURE_PASSWORD",
+    narration: "Enter your password.",
+  });
+  return plan;
+}
+
+const CREDENTIAL_ENV = "WAYDOCS_AI_CREDENTIAL_FIXTURE_PASSWORD";
+
+test("advanceRun: happy path stops at each gate in order and finishes after publish approval", async (t) => {
   const fixture = await startLoginFixtureServer();
   t.after(() => fixture.close());
+  const previous = process.env[CREDENTIAL_ENV];
+  process.env[CREDENTIAL_ENV] = "fixture-secret-value";
+  t.after(() => {
+    if (previous === undefined) delete process.env[CREDENTIAL_ENV];
+    else process.env[CREDENTIAL_ENV] = previous;
+  });
 
   const deps = makeDeps({
     stagingBaseUrl: fixture.url,
-    planProvider: createFakePlanProvider([loginPlan(fixture.url)]),
+    planProvider: createFakePlanProvider([loginPlanWithCredential(fixture.url)]),
+    credentialRefs: [{ ref: "FIXTURE_PASSWORD", allowedTargets: ["Password"] }],
+    credentialStore: createEnvCredentialStore(process.env),
   });
   const opts = { runsDir: deps.runsDir };
   const run = triggerRun({ target: "Getting Started" }, opts);
@@ -110,6 +137,7 @@ test("advanceRun: happy path stops at each gate in order", async (t) => {
   assert.equal(result.waitingOn, "plan");
   assert.equal(result.run.stage, "awaiting_plan_approval");
   assert.ok(result.run.planHash);
+  assert.ok(result.run.plan.steps.some((s) => s.credentialRef === "FIXTURE_PASSWORD"));
 
   approveRun(run.id, "plan", opts);
   result = await advanceRun(run.id, deps);
@@ -117,13 +145,25 @@ test("advanceRun: happy path stops at each gate in order", async (t) => {
   assert.equal(result.run.stage, "awaiting_approval");
   assert.equal(fixture.lastDashboardUser(), "testuser", "the plan really executed against the fixture");
   assert.deepEqual(deps.fixtureResets, [run.id], "fixtures reset exactly once, before execution");
+  assert.equal(result.run.credentialSteps.length, 1, "the credential step was typed and recorded for masking");
+  assert.equal(result.run.credentialSteps[0].stepIndex, 2);
   assert.ok(result.run.narration, "narration recorded");
   assert.ok(result.run.assembly, "assembly recorded");
   assert.ok(result.run.assembly.outputPath.endsWith(".mp4"));
   assert.ok(fs.existsSync(result.run.assembly.outputPath), "the output mp4 exists");
+  assert.ok(
+    !JSON.stringify(getRun(run.id, opts)).includes("fixture-secret-value"),
+    "the credential value never reaches the run record",
+  );
+
+  requestApproval(run.id, "publish", opts);
+  approveRun(run.id, "publish", opts);
+  result = await advanceRun(run.id, deps);
+  assert.equal(result.done, true);
+  assert.equal(result.run.stage, "published");
 
   const stages = getRun(run.id, opts).history.map((h) => h.stage);
-  for (const expected of ["outline", "planned", "executed", "narrated", "assembled"]) {
+  for (const expected of ["outline", "planned", "executed", "narrated", "assembled", "published"]) {
     assert.ok(stages.includes(expected), `history passes through "${expected}"`);
   }
 });
@@ -367,6 +407,163 @@ test("advanceRun: a narration failure is recorded and returned as blocked", asyn
   assert.equal(persisted.lastFailure.message, "tts down");
 });
 
+// --- failedAtStage + retry (R18) ---------------------------------------------
+
+test("advanceRun records failedAtStage for a failure the stage recorded itself", async () => {
+  const deps = makeDeps({ planProvider: createFakePlanProvider([{ refusal: "x" }]) });
+  const opts = { runsDir: deps.runsDir };
+  const run = triggerRun({ target: "Getting Started" }, opts);
+  await advanceRun(run.id, deps, { seeds: SEEDS });
+  approveRun(run.id, "outline", opts);
+  await advanceRun(run.id, deps);
+  assert.equal(getRun(run.id, opts).failedAtStage, "approved");
+});
+
+test("advanceRun records failedAtStage for outline_empty and narration failures", async () => {
+  const empty = makeDeps({ wayContext: fakeWayContext({ hit: false }) });
+  const a = triggerRun({ target: "Getting Started" }, { runsDir: empty.runsDir });
+  await advanceRun(a.id, empty, { seeds: SEEDS });
+  assert.equal(getRun(a.id, { runsDir: empty.runsDir }).failedAtStage, "outline");
+
+  const deps = makeDeps({
+    ttsProvider: {
+      async synthesizeSpeech() {
+        throw new Error("tts down");
+      },
+    },
+  });
+  const b = triggerRun({ target: "Getting Started" }, { runsDir: deps.runsDir });
+  updateRun(b.id, { stage: "executed", plan: loginPlan("http://127.0.0.1:1") }, { runsDir: deps.runsDir });
+  await advanceRun(b.id, deps);
+  assert.equal(getRun(b.id, { runsDir: deps.runsDir }).failedAtStage, "executed");
+});
+
+test("retryRun after a planning failure re-enters \"approved\" and the next advance plans again", async () => {
+  const deps = makeDeps({
+    planProvider: createFakePlanProvider([{ refusal: "x" }, loginPlan("http://127.0.0.1:1")]),
+  });
+  const opts = { runsDir: deps.runsDir };
+  const run = triggerRun({ target: "Getting Started" }, opts);
+  await advanceRun(run.id, deps, { seeds: SEEDS });
+  approveRun(run.id, "outline", opts);
+  assert.equal((await advanceRun(run.id, deps)).blocked, "planning_failed");
+
+  const retried = retryRun(run.id, opts);
+  assert.equal(retried.stage, "approved");
+  assert.equal(retried.status, "pending");
+  assert.equal(retried.failureReason, null);
+  assert.equal(retried.retries.length, 1);
+  assert.equal(retried.retries[0].fromStage, "blocked");
+  assert.equal(retried.retries[0].toStage, "approved");
+  assert.ok(retried.retries[0].at);
+
+  const result = await advanceRun(run.id, deps);
+  assert.equal(result.waitingOn, "plan");
+  assert.equal(deps.planProvider.calls.length, 2, "the plan provider was called again");
+  assert.equal(deps.wayContext.calls.length, 1, "the outline was not regenerated");
+});
+
+test("retryRun after a fixture reset failure re-enters \"plan_approved\" and the next advance resets and executes", async (t) => {
+  const fixture = await startLoginFixtureServer();
+  t.after(() => fixture.close());
+  let resetCalls = 0;
+  const deps = makeDeps({
+    stagingBaseUrl: fixture.url,
+    planProvider: createFakePlanProvider([loginPlan(fixture.url)]),
+    fixtureResetRunner: async () => {
+      resetCalls += 1;
+      if (resetCalls === 1) throw new Error("reset script exploded");
+    },
+  });
+  const opts = { runsDir: deps.runsDir };
+  const run = triggerRun({ target: "Getting Started" }, opts);
+  await advanceRun(run.id, deps, { seeds: SEEDS });
+  approveRun(run.id, "outline", opts);
+  await advanceRun(run.id, deps);
+  approveRun(run.id, "plan", opts);
+  assert.equal((await advanceRun(run.id, deps)).blocked, "fixture_reset_failed");
+  assert.equal(getRun(run.id, opts).failedAtStage, "plan_approved");
+
+  const retried = retryRun(run.id, opts);
+  assert.equal(retried.stage, "plan_approved");
+
+  const result = await advanceRun(run.id, deps);
+  assert.equal(resetCalls, 2, "fixtures were reset again before executing");
+  assert.equal(fixture.lastDashboardUser(), "testuser", "the plan executed after the retry");
+  assert.equal(result.waitingOn, "publish");
+});
+
+function approvedPlanEntries(plan) {
+  return [
+    { gate: "outline", decision: "approved", by: null, at: new Date().toISOString() },
+    { gate: "plan", decision: "approved", by: null, at: new Date().toISOString(), planHash: hashPlan(plan) },
+  ];
+}
+
+test("retryRun on an interrupted \"executing\" run re-enters \"plan_approved\"", () => {
+  const runsDir = tempDir("waydocs-pipeline-runs-");
+  const plan = validateTutorialPlan(loginPlan("http://127.0.0.1:1"));
+  const run = triggerRun({ target: "Getting Started" }, { runsDir });
+  updateRun(run.id, { status: "running", stage: "executing", plan, approvals: approvedPlanEntries(plan) }, { runsDir });
+
+  const retried = retryRun(run.id, { runsDir });
+  assert.equal(retried.stage, "plan_approved");
+  assert.equal(retried.status, "pending");
+  assert.deepEqual(
+    { fromStage: retried.retries[0].fromStage, toStage: retried.retries[0].toStage },
+    { fromStage: "executing", toStage: "plan_approved" },
+  );
+});
+
+test("retryRun refuses a \"changed\" run and points at replan", () => {
+  const runsDir = tempDir("waydocs-pipeline-runs-");
+  const run = triggerRun({ target: "Getting Started" }, { runsDir });
+  updateRun(run.id, { status: "failed", stage: "changed", changed: { reason: "target_unresolved" } }, { runsDir });
+  const before = getRun(run.id, { runsDir });
+
+  assert.throws(() => retryRun(run.id, { runsDir }), /replan/);
+  assert.deepEqual(getRun(run.id, { runsDir }), before, "a refused retry writes nothing");
+});
+
+test("retryRun refuses a run that has not failed, an unknown failedAtStage, and an unknown run", () => {
+  const runsDir = tempDir("waydocs-pipeline-runs-");
+  const waiting = triggerRun({ target: "Getting Started" }, { runsDir });
+  updateRun(waiting.id, { stage: "awaiting_plan_approval" }, { runsDir });
+  assert.throws(() => retryRun(waiting.id, { runsDir }), /cannot be retried/);
+
+  const odd = triggerRun({ target: "Getting Started" }, { runsDir });
+  updateRun(odd.id, { status: "failed", stage: "blocked", failedAtStage: "teleporting" }, { runsDir });
+  assert.throws(() => retryRun(odd.id, { runsDir }), /teleporting/);
+
+  assert.throws(() => retryRun("no-such-run", { runsDir }), /no such run/);
+});
+
+test("retryRun falls back to \"planning\" when the plan approval was rejected", () => {
+  const runsDir = tempDir("waydocs-pipeline-runs-");
+  const plan = validateTutorialPlan(loginPlan("http://127.0.0.1:1"));
+  const run = triggerRun({ target: "Getting Started" }, { runsDir });
+  const approvals = [
+    ...approvedPlanEntries(plan),
+    { gate: "plan", decision: "rejected", by: null, reason: "no", at: new Date().toISOString() },
+  ];
+  updateRun(
+    run.id,
+    { status: "failed", stage: "blocked", failureReason: "fixture_reset_failed", failedAtStage: "plan_approved", plan, approvals },
+    { runsDir },
+  );
+
+  const retried = retryRun(run.id, { runsDir });
+  assert.equal(retried.stage, "planning");
+  assert.equal(retried.retries[0].toStage, "planning");
+});
+
+test("retryRun falls back to \"planning\" when the outline was never approved", () => {
+  const runsDir = tempDir("waydocs-pipeline-runs-");
+  const run = triggerRun({ target: "Getting Started" }, { runsDir });
+  updateRun(run.id, { status: "failed", stage: "blocked", failedAtStage: "approved" }, { runsDir });
+  assert.equal(retryRun(run.id, { runsDir }).stage, "planning");
+});
+
 // --- deps ------------------------------------------------------------------
 
 test("parseCredentialRefs: unset or empty means no refs", () => {
@@ -424,6 +621,7 @@ const BASE_ENV = {
   WAYDOCS_AI_WAYCONTEXT_PROJECT: "demo-project",
   WAYDOCS_AI_STAGING_BASE_URL: "https://staging.example.com",
   WAYDOCS_AI_STAGING_ALLOWLIST: "staging.example.com",
+  WAYDOCS_AI_FIXTURE_RESET_CMD: "true",
 };
 
 test("createPipelineDeps: names every missing required variable, never a value", async () => {
@@ -433,6 +631,7 @@ test("createPipelineDeps: names every missing required variable, never a value",
     (err) => {
       assert.match(err.message, /WAYDOCS_AI_WAYCONTEXT_PROJECT/);
       assert.match(err.message, /WAYDOCS_AI_STAGING_BASE_URL/);
+      assert.match(err.message, /WAYDOCS_AI_FIXTURE_RESET_CMD/);
       assert.ok(!err.message.includes("SECRET_LOOKING_VALUE_123"));
       return true;
     },
@@ -513,7 +712,7 @@ test("createPipelineDeps: builds deps from env and close() swallows close errors
     factories,
   );
 
-  assert.deepEqual(factories.created, [{ project: "demo-project", command: "/opt/bin/waycontext-mcp" }]);
+  assert.deepEqual(factories.created, [{ project: "demo-project", command: "/opt/bin/waycontext-mcp", args: [] }]);
   assert.equal(deps.stagingBaseUrl, "https://staging.example.com");
   assert.deepEqual(deps.credentialRefs, [{ ref: "ADMIN_PASSWORD", allowedTargets: ["Password"] }]);
   assert.deepEqual(deps.allowlist, ["staging.example.com", "other.example.com"]);
@@ -532,8 +731,129 @@ test("createPipelineDeps: defaults the WayContext command and leaves language un
   const factories = fakeFactories();
   const deps = await createPipelineDeps({ ...BASE_ENV }, factories);
   assert.equal(factories.created[0].command, "waycontext-mcp");
+  assert.deepEqual(factories.created[0].args, []);
   assert.equal(deps.language, undefined);
   assert.deepEqual(deps.credentialRefs, []);
-  assert.equal(deps.fixtureResetRunner, undefined);
+  assert.equal(typeof deps.fixtureResetRunner, "function", "the reset command is wired as a runner");
   await deps.close();
+});
+
+test("createPipelineDeps: WAYDOCS_AI_FIXTURE_RESET_CMD is required unless a runner is supplied", async () => {
+  const factories = fakeFactories();
+  const env = { ...BASE_ENV };
+  delete env.WAYDOCS_AI_FIXTURE_RESET_CMD;
+  await assert.rejects(
+    () => createPipelineDeps(env, factories),
+    (err) => {
+      assert.equal(err.name, "PipelineConfigError");
+      assert.match(err.message, /WAYDOCS_AI_FIXTURE_RESET_CMD/);
+      return true;
+    },
+  );
+  assert.equal(factories.created.length, 0, "no WayContext connection without a reset command");
+
+  const runner = async () => {};
+  const deps = await createPipelineDeps(env, { ...factories, fixtureResetRunner: runner });
+  assert.equal(deps.fixtureResetRunner, runner);
+  await deps.close();
+});
+
+test("createPipelineDeps: the staging base URL host must be on the allowlist", async () => {
+  const factories = fakeFactories();
+  await assert.rejects(
+    () =>
+      createPipelineDeps(
+        { ...BASE_ENV, WAYDOCS_AI_STAGING_BASE_URL: "https://prod-secret-host.example.com" },
+        factories,
+      ),
+    (err) => {
+      assert.equal(err.name, "PipelineConfigError");
+      assert.match(err.message, /WAYDOCS_AI_STAGING_BASE_URL/);
+      assert.match(err.message, /WAYDOCS_AI_STAGING_ALLOWLIST/);
+      assert.ok(!err.message.includes("prod-secret-host"));
+      assert.ok(!err.message.includes("staging.example.com"));
+      return true;
+    },
+  );
+  assert.equal(factories.created.length, 0);
+
+  const wildcard = await createPipelineDeps(
+    { ...BASE_ENV, WAYDOCS_AI_STAGING_BASE_URL: "https://a.staging.example.com", WAYDOCS_AI_STAGING_ALLOWLIST: "*.staging.example.com" },
+    factories,
+  );
+  assert.equal(wildcard.stagingBaseUrl, "https://a.staging.example.com");
+  await wildcard.close();
+});
+
+test("createPipelineDeps: WAYDOCS_AI_WAYCONTEXT_ARGS is split on whitespace", async () => {
+  const factories = fakeFactories();
+  const deps = await createPipelineDeps(
+    { ...BASE_ENV, WAYDOCS_AI_WAYCONTEXT_CMD: "node", WAYDOCS_AI_WAYCONTEXT_ARGS: "  /srv/stub.js   --flag " },
+    factories,
+  );
+  assert.deepEqual(factories.created[0], { project: "demo-project", command: "node", args: ["/srv/stub.js", "--flag"] });
+  await deps.close();
+});
+
+test("parseTtsVoices: parses LANG=VOICE entries and rejects malformed ones without echoing values", () => {
+  assert.deepEqual(parseTtsVoices(undefined), {});
+  assert.deepEqual(parseTtsVoices(" "), {});
+  assert.deepEqual(parseTtsVoices("vi=nova, en = alloy ,"), { vi: "nova", en: "alloy" });
+  for (const bad of ["vi", "vi=", "=nova", "vi=nova,en", "vi=nova,vi=alloy"]) {
+    assert.throws(
+      () => parseTtsVoices(bad),
+      (err) => {
+        assert.equal(err.name, "PipelineConfigError", bad);
+        assert.match(err.message, /WAYDOCS_AI_TTS_VOICES/);
+        assert.ok(!err.message.includes("nova") && !err.message.includes("alloy"), bad);
+        return true;
+      },
+    );
+  }
+});
+
+test("createPipelineDeps: wires the OpenAI TTS model, default voice and per-language voices", async () => {
+  const factories = fakeFactories();
+  const ttsCalls = [];
+  const createOpenAiTtsProvider = (opts) => {
+    ttsCalls.push(opts);
+    return { synthesizeSpeech: async () => ({}) };
+  };
+  const deps = await createPipelineDeps(
+    {
+      ...BASE_ENV,
+      WAYDOCS_AI_TTS_PROVIDER: "openai",
+      OPENAI_API_KEY: "sk-test-not-real",
+      WAYDOCS_AI_TTS_MODEL: "tts-test-model",
+      WAYDOCS_AI_TTS_VOICE: "echo",
+      WAYDOCS_AI_TTS_VOICES: "vi=nova,en=alloy",
+    },
+    { ...factories, createOpenAiTtsProvider },
+  );
+  assert.deepEqual(ttsCalls, [
+    {
+      apiKey: "sk-test-not-real",
+      model: "tts-test-model",
+      defaultVoice: "echo",
+      voicesByLanguage: { vi: "nova", en: "alloy" },
+    },
+  ]);
+  await deps.close();
+
+  ttsCalls.length = 0;
+  const defaults = await createPipelineDeps(
+    { ...BASE_ENV, WAYDOCS_AI_TTS_PROVIDER: "openai", OPENAI_API_KEY: "sk-test-not-real" },
+    { ...factories, createOpenAiTtsProvider },
+  );
+  assert.deepEqual(ttsCalls, [{ apiKey: "sk-test-not-real", voicesByLanguage: {} }], "unset vars keep provider defaults");
+  await defaults.close();
+
+  await assert.rejects(
+    () =>
+      createPipelineDeps(
+        { ...BASE_ENV, WAYDOCS_AI_TTS_PROVIDER: "openai", OPENAI_API_KEY: "sk-test-not-real", WAYDOCS_AI_TTS_VOICES: "vi" },
+        { ...factories, createOpenAiTtsProvider },
+      ),
+    /WAYDOCS_AI_TTS_VOICES/,
+  );
 });

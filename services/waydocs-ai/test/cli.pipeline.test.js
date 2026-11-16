@@ -149,7 +149,7 @@ test("`advance` on a resumable run without pipeline config exits 1 naming no val
 
 test("`help` lists the new commands and the plan gate", () => {
   const r = cli(["help"], tmpDir());
-  for (const s of ["advance", "show-plan", "--advance", "outline|plan|publish"]) {
+  for (const s of ["advance", "show-plan", "--advance", "outline|plan|publish", "retry <runId>"]) {
     assert.ok(r.out.includes(s), s);
   }
 });
@@ -210,4 +210,72 @@ test("config error names the missing variable and never echoes other env values"
   assert.match(r.err, /WAYDOCS_AI_WAYCONTEXT_PROJECT/);
   assert.ok(!r.err.includes("sentinel-xyz"));
   assert.ok(!r.out.includes("sentinel-xyz"));
+});
+
+function runFiles(runsDir) {
+  return fs.existsSync(runsDir) ? fs.readdirSync(runsDir).filter((f) => f.endsWith(".json")) : [];
+}
+
+test("`run --advance` with required env missing exits 1 and creates no run", () => {
+  const runsDir = path.join(tmpDir(), "runs");
+  const seedsFile = path.join(path.dirname(runsDir), "seeds.json");
+  fs.writeFileSync(seedsFile, JSON.stringify([{ id: "s1" }]));
+  const r = cli(["run", "X", "--seeds", seedsFile, "--advance"], runsDir);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /WAYDOCS_AI_WAYCONTEXT_PROJECT/);
+  assert.deepEqual(runFiles(runsDir), [], "no orphan run is created on a config error");
+});
+
+test("`run --language` shorter than 2 characters exits 1 and creates no run", () => {
+  const runsDir = path.join(tmpDir(), "runs");
+  for (const language of ["x", " v "]) {
+    const r = cli(["run", "Target", "--language", language], runsDir);
+    assert.equal(r.code, 1, language);
+    assert.match(r.err, /--language/);
+  }
+  assert.deepEqual(runFiles(runsDir), []);
+});
+
+test("`advance` on an in-flight run reports interrupted, exit 2, without deps", () => {
+  const runsDir = tmpDir();
+  const created = triggerRun({ target: "Crashed" }, { runsDir });
+  updateRun(created.id, { status: "running", stage: "executing" }, { runsDir });
+  const r = cli(["advance", created.id], runsDir);
+  assert.equal(r.code, 2, r.err);
+  assert.deepEqual(JSON.parse(r.out), { id: created.id, stage: "executing", blocked: "interrupted" });
+});
+
+test("`retry` moves a blocked run back to its re-entry stage", () => {
+  const runsDir = tmpDir();
+  const created = triggerRun({ target: "Retry me" }, { runsDir });
+  updateRun(
+    created.id,
+    {
+      status: "failed",
+      stage: "blocked",
+      failureReason: "planning_failed",
+      failedAtStage: "approved",
+      approvals: [{ gate: "outline", decision: "approved", by: null, at: new Date().toISOString() }],
+    },
+    { runsDir },
+  );
+  const r = cli(["retry", created.id], runsDir);
+  assert.equal(r.code, 0, r.err);
+  const out = JSON.parse(r.out);
+  assert.equal(out.stage, "approved");
+  assert.equal(out.status, "pending");
+  assert.equal(out.failureReason, null);
+  assert.equal(getRun(created.id, { runsDir }).retries.length, 1);
+});
+
+test("`retry` refuses a changed run (exit 1, points at replan), a missing run and a missing id", () => {
+  const runsDir = tmpDir();
+  const created = triggerRun({ target: "Changed" }, { runsDir });
+  updateRun(created.id, { status: "failed", stage: "changed", changed: { reason: "target_unresolved" } }, { runsDir });
+  const r = cli(["retry", created.id], runsDir);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /replan/);
+  assert.equal(getRun(created.id, { runsDir }).stage, "changed");
+  assert.equal(cli(["retry", "nope"], runsDir).code, 1);
+  assert.equal(cli(["retry"], runsDir).code, 1);
 });
