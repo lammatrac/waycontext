@@ -6,11 +6,14 @@
  *
  *   - `APPROVAL_GATES.outline` -- Q-002's outline-approval gate: human
  *     sign-off on Phase 4's generated outline (`run.stage === "outline"`)
- *     before a full plan is built/executed. Its `approvedStage` is
- *     literally `"approved"` -- not a free choice: Phase 6's
- *     `executor.js` already ships with `planApproved` defaulting to
- *     `run.stage === "approved"` (see contracts.md, Phase 6). This gate
- *     must produce exactly that string for that default to mean anything.
+ *     before a full plan is built. It does NOT authorize execution; that
+ *     requires the separate plan gate below.
+ *
+ *   - `APPROVAL_GATES.plan` -- sign-off on the concrete tutorial plan
+ *     (`run.stage === "planned"`), bound to a SHA-256 of the plan computed
+ *     from the stored `run.plan` at approval time. The executor always
+ *     calls `assertPlanApproved`, which re-hashes the plan it is about to
+ *     run, so an edited plan is refused.
  *
  *   - `APPROVAL_GATES.publish` -- REQ-016/AC-008's publish gate: human
  *     approval of Phase 8's assembled video (`run.stage === "assembled"`)
@@ -26,6 +29,7 @@
  */
 import { getRun, updateRun } from "../orchestrator/runStore.js";
 import { hashPlan } from "../tutorial/planHash.js";
+import { validateTutorialPlan } from "../tutorial/schema.js";
 
 export class ApprovalError extends Error {
   constructor(reason, details = {}) {
@@ -120,6 +124,26 @@ export function approveRun(runId, gateName, options = {}) {
   const run = loadRun(runId, options);
   assertAwaiting(run, gate, runId);
 
+  // The plan gate binds the sign-off to the plan actually stored on the run:
+  // the hash is computed here (same normalization as the executor), never
+  // trusted from `run.planHash`.
+  let planHash;
+  if (gate.name === "plan") {
+    if (!run.plan) throw new ApprovalError("plan_missing", { runId });
+    try {
+      planHash = hashPlan(validateTutorialPlan(run.plan));
+    } catch (err) {
+      throw new ApprovalError("invalid_plan", { runId, message: err.message });
+    }
+    if (run.planHash && run.planHash !== planHash) {
+      throw new ApprovalError("plan_hash_mismatch", {
+        runId,
+        storedPlanHash: run.planHash,
+        computedPlanHash: planHash,
+      });
+    }
+  }
+
   const approvals = [
     ...(run.approvals || []),
     {
@@ -127,8 +151,7 @@ export function approveRun(runId, gateName, options = {}) {
       decision: "approved",
       by: options.approvedBy || null,
       at: new Date().toISOString(),
-      // The plan gate binds the sign-off to the exact plan content reviewed.
-      ...(gate.name === "plan" ? { planHash: run.planHash || null } : {}),
+      ...(gate.name === "plan" ? { planHash } : {}),
     },
   ];
 
@@ -163,10 +186,10 @@ export function rejectRun(runId, gateName, options = {}) {
 
 // --- Precondition assertions (AC-008's actual enforcement point) -----------
 //
-// Mirrors Phase 3's `guardrails.js` pattern: a pure precondition function a
-// future caller is expected to call, not itself wired into Phase 6/8 (both
-// already `done`, out of this phase's edit scope -- see contracts.md, Phase
-// 9, "Known integration gap").
+// Mirrors Phase 3's `guardrails.js` pattern: pure precondition functions.
+// `executeTutorialPlan` calls `assertOutlineApproved` and
+// `assertPlanApproved` before launching a browser; `assertPublishApproved`
+// is for whatever eventual publish action gets built.
 
 function latestApproval(run, gateName) {
   const entries = ((run && run.approvals) || []).filter((a) => a.gate === gateName);

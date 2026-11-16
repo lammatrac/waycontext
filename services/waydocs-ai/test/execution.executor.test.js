@@ -338,11 +338,40 @@ test("executeTutorialPlan blocks when the plan was modified after approval", asy
   });
   run = approveForExecution(run, plan, runsDir);
   const tampered = { ...plan, steps: [{ action: "goto", url: "http://127.0.0.1:2/" }] };
-  const browserType = { launch: async () => { throw new Error("must not launch"); } };
+  let launched = false;
+  const browserType = { launch: async () => { launched = true; throw new Error("must not launch"); } };
 
   await assert.rejects(
     () => executeTutorialPlan(tampered, run, { runsDir, allowlist: ["127.0.0.1"], browserType }),
     (err) => err.details && err.details.reason === "plan_hash_mismatch",
   );
-  assert.equal(getRun(run.id, { runsDir }).failureReason, "plan_hash_mismatch");
+  assert.equal(launched, false);
+  const persisted = getRun(run.id, { runsDir });
+  assert.equal(persisted.stage, "blocked");
+  assert.equal(persisted.failureReason, "plan_hash_mismatch");
+});
+
+test("executeTutorialPlan permits a destructive step for a fully plan-approved run with no override", async (t) => {
+  const fixture = await startLoginFixtureServer();
+  t.after(() => fixture.close());
+  const runsDir = tempDir("waydocs-runs-");
+  const mediaDir = tempDir("waydocs-media-");
+  let run = triggerRun({ target: "Destructive approved" }, { runsDir });
+  run = markFixturesReset(run, runsDir);
+  const plan = newTutorialPlan({
+    title: "t",
+    language: "en",
+    steps: [
+      { action: "goto", url: `${fixture.url}/` },
+      { action: "click", target: "Delete Account" },
+    ],
+  });
+  run = approveForExecution(run, plan, runsDir);
+
+  // The destructive guard passes; the fixture has no such button, so the
+  // step is reached and fails as an unresolved target, not a guardrail.
+  await assert.rejects(
+    () => executeTutorialPlan(plan, run, { runsDir, mediaDir, allowlist: ["127.0.0.1"], actionTimeoutMs: 300 }),
+    (err) => err instanceof ExecutionError && err.details.reason === "target_unresolved" && err.details.stepIndex === 1,
+  );
 });

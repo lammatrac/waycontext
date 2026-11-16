@@ -15,6 +15,7 @@ import {
   assertPublishApproved,
   assertPlanApproved,
 } from "../src/approval/approvalGate.js";
+import { validateTutorialPlan } from "../src/tutorial/schema.js";
 import { hashPlan } from "../src/tutorial/planHash.js";
 
 function tmpRunsDir() {
@@ -262,4 +263,55 @@ test("hashPlan is key-order independent", () => {
   assert.equal(hashPlan({ a: 1, b: 2 }), hashPlan({ b: 2, a: 1 }));
   assert.equal(hashPlan({ x: { a: 1, b: [{ c: 1, d: 2 }] } }), hashPlan({ x: { b: [{ d: 2, c: 1 }], a: 1 } }));
   assert.notEqual(hashPlan({ a: 1 }), hashPlan({ a: 2 }));
+});
+
+test("approveRun plan refuses when run.plan is missing", () => {
+  const runsDir = tmpRunsDir();
+  const created = triggerRun({ target: "No plan" }, { runsDir });
+  updateRun(created.id, { stage: "planned" }, { runsDir });
+  requestApproval(created.id, "plan", { runsDir });
+  assert.throws(
+    () => approveRun(created.id, "plan", { runsDir }),
+    (err) => err instanceof ApprovalError && err.details.reason === "plan_missing",
+  );
+  const after = getRun(created.id, { runsDir });
+  assert.equal(after.stage, "awaiting_plan_approval");
+  assert.equal((after.approvals || []).length, 0);
+});
+
+test("approveRun plan refuses when stored planHash disagrees with run.plan", () => {
+  const runsDir = tmpRunsDir();
+  const id = runAtPlanned(runsDir);
+  updateRun(id, { planHash: "0".repeat(64) }, { runsDir });
+  requestApproval(id, "plan", { runsDir });
+  const before = getRun(id, { runsDir }).approvals.length;
+  assert.throws(
+    () => approveRun(id, "plan", { runsDir }),
+    (err) => err instanceof ApprovalError && err.details.reason === "plan_hash_mismatch",
+  );
+  const after = getRun(id, { runsDir });
+  assert.equal(after.stage, "awaiting_plan_approval");
+  assert.equal(after.approvals.length, before);
+});
+
+test("approveRun plan surfaces an invalid plan as invalid_plan", () => {
+  const runsDir = tmpRunsDir();
+  const id = runAtPlanned(runsDir);
+  updateRun(id, { plan: { title: "", steps: [] } }, { runsDir });
+  requestApproval(id, "plan", { runsDir });
+  assert.throws(
+    () => approveRun(id, "plan", { runsDir }),
+    (err) => err instanceof ApprovalError && err.details.reason === "invalid_plan",
+  );
+  assert.equal(getRun(id, { runsDir }).stage, "awaiting_plan_approval");
+});
+
+test("approveRun plan records the computed hash", () => {
+  const runsDir = tmpRunsDir();
+  const plan = samplePlan();
+  const id = runAtPlanned(runsDir, plan);
+  updateRun(id, { planHash: undefined }, { runsDir });
+  requestApproval(id, "plan", { runsDir });
+  const run = approveRun(id, "plan", { runsDir });
+  assert.equal(run.approvals.at(-1).planHash, hashPlan(validateTutorialPlan(plan)));
 });
