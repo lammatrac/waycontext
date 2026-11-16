@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { triggerRun, getRun, updateRun } from "../src/orchestrator/runStore.js";
-import { approveRun, rejectRun } from "../src/approval/approvalGate.js";
+import { approveRun, rejectRun, requestApproval } from "../src/approval/approvalGate.js";
 import { createFakePlanProvider } from "../src/planning/planner.js";
 import { createLocalTtsProvider } from "../src/narration/ttsProvider.js";
 import { advanceRun } from "../src/orchestrator/pipeline.js";
@@ -218,6 +218,41 @@ test("advanceRun: changed run reports blocked and does not re-execute", async ()
   assert.equal(getRun(run.id, opts).history.length, historyLength);
 });
 
+test("advanceRun: an in-flight stage reports interrupted without writing", async () => {
+  const browserType = trackingBrowserType();
+  const deps = makeDeps({ browserType });
+  const opts = { runsDir: deps.runsDir };
+  const run = triggerRun({ target: "Getting Started" }, opts);
+  updateRun(run.id, { status: "running", stage: "executing" }, opts);
+  const historyLength = getRun(run.id, opts).history.length;
+
+  const result = await advanceRun(run.id, deps);
+  assert.equal(result.blocked, "interrupted");
+  assert.equal(result.run.stage, "executing");
+  assert.equal(getRun(run.id, opts).history.length, historyLength);
+  assert.equal(browserType.launches.length, 0);
+  assert.equal(deps.fixtureResets.length, 0);
+
+  updateRun(run.id, { stage: "some_future_stage" }, opts);
+  assert.equal((await advanceRun(run.id, deps)).blocked, "interrupted");
+});
+
+test("advanceRun: a rejected publish re-runs the outline from stored seeds", async () => {
+  const deps = makeDeps();
+  const opts = { runsDir: deps.runsDir };
+  const run = triggerRun({ target: "Getting Started" }, opts);
+  updateRun(run.id, { seeds: SEEDS, stage: "assembled" }, opts);
+  requestApproval(run.id, "publish", opts);
+  assert.equal((await advanceRun(run.id, deps)).waitingOn, "publish");
+  rejectRun(run.id, "publish", opts);
+  assert.equal(getRun(run.id, opts).stage, "planning");
+
+  const result = await advanceRun(run.id, deps);
+  assert.equal(result.waitingOn, "outline");
+  assert.equal(deps.wayContext.calls.length, 1, "the outline stage ran from the stored seeds");
+  assert.deepEqual(result.run.seeds, SEEDS);
+});
+
 test("advanceRun: blocked run reports its failureReason", async () => {
   const runsDir = tempDir("waydocs-pipeline-runs-");
   const run = triggerRun({ target: "Getting Started" }, { runsDir });
@@ -348,7 +383,7 @@ test("parseCredentialRefs: parses refs and their allowed targets", () => {
 });
 
 test("parseCredentialRefs: a ref with no targets is a config error", () => {
-  assert.throws(() => parseCredentialRefs("ADMIN_PASSWORD"), /WAYDOCS_AI_CREDENTIAL_REFS/);
+  assert.throws(() => parseCredentialRefs("ADMIN_PASSWORD"), /entry 1 is missing '='/);
   assert.throws(() => parseCredentialRefs("ADMIN_PASSWORD="), /no allowed targets/);
   assert.throws(() => parseCredentialRefs("ADMIN_PASSWORD= | "), /no allowed targets/);
 });
@@ -357,6 +392,11 @@ test("parseCredentialRefs: rejects an invalid or duplicate ref name", () => {
   assert.throws(() => parseCredentialRefs("lower_case=Password"), /WAYDOCS_AI_CREDENTIAL_REFS/);
   assert.throws(() => parseCredentialRefs("=Password"), /WAYDOCS_AI_CREDENTIAL_REFS/);
   assert.throws(() => parseCredentialRefs("A=Password,A=Other"), /duplicate/);
+});
+
+test("parseCredentialRefs: error positions count empty entries too", () => {
+  assert.throws(() => parseCredentialRefs("A=Password,,B"), /entry 3 is missing '='/);
+  assert.throws(() => parseCredentialRefs(" , A=Password, ,lower=X"), /entry 4 has an invalid ref name/);
 });
 
 function fakeFactories() {
@@ -383,6 +423,7 @@ function fakeFactories() {
 const BASE_ENV = {
   WAYDOCS_AI_WAYCONTEXT_PROJECT: "demo-project",
   WAYDOCS_AI_STAGING_BASE_URL: "https://staging.example.com",
+  WAYDOCS_AI_STAGING_ALLOWLIST: "staging.example.com",
 };
 
 test("createPipelineDeps: names every missing required variable, never a value", async () => {
@@ -438,6 +479,23 @@ test("createPipelineDeps: invalid values fail fast without echoing them", async 
   assert.equal(factories.created.length, 0);
 });
 
+test("createPipelineDeps: an empty staging allowlist fails fast before connecting", async () => {
+  const factories = fakeFactories();
+  for (const allowlist of [undefined, "", " , "]) {
+    const env = { ...BASE_ENV, WAYDOCS_AI_STAGING_ALLOWLIST: allowlist };
+    if (allowlist === undefined) delete env.WAYDOCS_AI_STAGING_ALLOWLIST;
+    await assert.rejects(
+      () => createPipelineDeps(env, factories),
+      (err) => {
+        assert.equal(err.name, "PipelineConfigError");
+        assert.match(err.message, /WAYDOCS_AI_STAGING_ALLOWLIST/);
+        return true;
+      },
+    );
+  }
+  assert.equal(factories.created.length, 0, "no WayContext connection without an allowlist");
+});
+
 test("createPipelineDeps: builds deps from env and close() swallows close errors", async () => {
   const factories = fakeFactories();
   const deps = await createPipelineDeps(
@@ -448,8 +506,8 @@ test("createPipelineDeps: builds deps from env and close() swallows close errors
       WAYDOCS_AI_STAGING_ALLOWLIST: "staging.example.com, other.example.com",
       WAYDOCS_AI_LANGUAGE: "vi",
       WAYDOCS_AI_PLANNER_MODEL: "claude-test-model",
-      WAYDOCS_AI_RUNS_DIR: "/tmp/runs",
-      WAYDOCS_AI_MEDIA_DIR: "/tmp/media",
+      WAYDOCS_AI_RUNS_DIR: " /tmp/runs ",
+      WAYDOCS_AI_MEDIA_DIR: "/tmp/media\n",
       WAYDOCS_AI_CREDENTIAL_ADMIN_PASSWORD: "pw",
     },
     factories,

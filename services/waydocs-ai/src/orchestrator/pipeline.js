@@ -7,8 +7,9 @@
  *
  * `advanceRun` loops until the run reaches a gate (`waitingOn`), a terminal
  * stage (`done`) or a failure (`blocked`). A stage failure that has been
- * recorded on the run is returned as `{ run, blocked: <failureReason> }`;
- * only unexpected errors (unknown run, usage errors, an unresumable stage)
+ * recorded on the run is returned as `{ run, blocked: <failureReason> }`, and
+ * a run left at an in-flight or unknown stage returns `blocked: "interrupted"`
+ * without any write. Only unexpected errors (unknown run, usage errors)
  * throw.
  */
 import { APPROVAL_GATES, requestApproval } from "../approval/approvalGate.js";
@@ -189,6 +190,8 @@ export async function advanceRun(runId, deps = {}, { seeds } = {}) {
       continue;
     }
 
-    throw new Error(`advanceRun: run "${runId}" is at stage "${stage}", which advanceRun cannot resume from`);
+    // An in-flight stage (e.g. "executing" after a crash) or one outside the
+    // transition table: report it without writing, never guess a next step.
+    return { run, blocked: "interrupted" };
   }
 }

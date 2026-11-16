@@ -33,38 +33,40 @@ function isSet(value) {
 export function parseCredentialRefs(str) {
   if (!isSet(str)) return [];
   const seen = new Set();
-  return str
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((entry, index) => {
-      const position = index + 1;
-      const eq = entry.indexOf("=");
-      if (eq === -1) {
-        throw new PipelineConfigError(
-          `WAYDOCS_AI_CREDENTIAL_REFS entry ${position} has no allowed targets (expected REF=Target A|Target B)`,
-        );
-      }
-      const ref = entry.slice(0, eq).trim();
-      if (!isValidCredentialRef(ref)) {
-        throw new PipelineConfigError(
-          `WAYDOCS_AI_CREDENTIAL_REFS entry ${position} has an invalid ref name (expected ^[A-Z][A-Z0-9_]*$)`,
-        );
-      }
-      if (seen.has(ref)) {
-        throw new PipelineConfigError(`WAYDOCS_AI_CREDENTIAL_REFS entry ${position} is a duplicate ref`);
-      }
-      seen.add(ref);
-      const allowedTargets = entry
-        .slice(eq + 1)
-        .split("|")
-        .map((target) => target.trim())
-        .filter(Boolean);
-      if (allowedTargets.length === 0) {
-        throw new PipelineConfigError(`WAYDOCS_AI_CREDENTIAL_REFS entry ${position} has no allowed targets`);
-      }
-      return { ref, allowedTargets };
-    });
+  const refs = [];
+  str.split(",").forEach((rawEntry, index) => {
+    const entry = rawEntry.trim();
+    if (!entry) return;
+    // Positions count every comma-separated entry, empty ones included, so they
+    // match what the operator sees in the variable.
+    const position = index + 1;
+    const eq = entry.indexOf("=");
+    if (eq === -1) {
+      throw new PipelineConfigError(
+        `WAYDOCS_AI_CREDENTIAL_REFS entry ${position} is missing '=' (expected REF=Target A|Target B)`,
+      );
+    }
+    const ref = entry.slice(0, eq).trim();
+    if (!isValidCredentialRef(ref)) {
+      throw new PipelineConfigError(
+        `WAYDOCS_AI_CREDENTIAL_REFS entry ${position} has an invalid ref name (expected ^[A-Z][A-Z0-9_]*$)`,
+      );
+    }
+    if (seen.has(ref)) {
+      throw new PipelineConfigError(`WAYDOCS_AI_CREDENTIAL_REFS entry ${position} is a duplicate ref`);
+    }
+    seen.add(ref);
+    const allowedTargets = entry
+      .slice(eq + 1)
+      .split("|")
+      .map((target) => target.trim())
+      .filter(Boolean);
+    if (allowedTargets.length === 0) {
+      throw new PipelineConfigError(`WAYDOCS_AI_CREDENTIAL_REFS entry ${position} has no allowed targets`);
+    }
+    refs.push({ ref, allowedTargets });
+  });
+  return refs;
 }
 
 function parseAllowlist(str) {
@@ -114,6 +116,12 @@ export async function createPipelineDeps(env = process.env, factories = {}) {
     throw new PipelineConfigError("WAYDOCS_AI_STAGING_BASE_URL must be an absolute http(s) URL");
   }
   const credentialRefs = parseCredentialRefs(env.WAYDOCS_AI_CREDENTIAL_REFS);
+  const allowlist = parseAllowlist(env.WAYDOCS_AI_STAGING_ALLOWLIST);
+  if (allowlist.length === 0) {
+    throw new PipelineConfigError(
+      "WAYDOCS_AI_STAGING_ALLOWLIST must list at least one staging host (comma-separated); nothing can run without it",
+    );
+  }
 
   const planProvider = createPlanProvider({
     model: isSet(env.WAYDOCS_AI_PLANNER_MODEL) ? env.WAYDOCS_AI_PLANNER_MODEL.trim() : DEFAULT_PLAN_MODEL,
@@ -131,13 +139,13 @@ export async function createPipelineDeps(env = process.env, factories = {}) {
     wayContext,
     planProvider,
     ttsProvider,
-    allowlist: parseAllowlist(env.WAYDOCS_AI_STAGING_ALLOWLIST),
+    allowlist,
     credentialStore: createEnvCredentialStore(env),
     stagingBaseUrl,
     credentialRefs,
     language: isSet(env.WAYDOCS_AI_LANGUAGE) ? env.WAYDOCS_AI_LANGUAGE.trim() : undefined,
-    runsDir: isSet(env.WAYDOCS_AI_RUNS_DIR) ? env.WAYDOCS_AI_RUNS_DIR : undefined,
-    mediaDir: isSet(env.WAYDOCS_AI_MEDIA_DIR) ? env.WAYDOCS_AI_MEDIA_DIR : undefined,
+    runsDir: isSet(env.WAYDOCS_AI_RUNS_DIR) ? env.WAYDOCS_AI_RUNS_DIR.trim() : undefined,
+    mediaDir: isSet(env.WAYDOCS_AI_MEDIA_DIR) ? env.WAYDOCS_AI_MEDIA_DIR.trim() : undefined,
     fixtureResetRunner: isSet(env.WAYDOCS_AI_FIXTURE_RESET_CMD)
       ? createShellResetRunner(env.WAYDOCS_AI_FIXTURE_RESET_CMD)
       : undefined,
