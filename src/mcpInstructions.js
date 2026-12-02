@@ -26,32 +26,8 @@
  * being one project behind costs the agent one `list_projects` call, whereas a
  * failed handshake costs it every tool.
  */
-import path from "node:path";
 
-import { readProjectCache } from "./projectCache.js";
-
-/**
- * Every project whose root contains `cwd`, deepest first, keeping ties.
- *
- * projectForCwd() answers the hook's question ("which one project?") and breaks
- * a tie arbitrarily, which is fine when the answer only picks the wording of an
- * advisory note. Here it would put a specific project name in the agent's
- * system prompt as "almost certainly the one to pass" -- and two names for one
- * root is common in practice, since an abandoned trial index of a repo stays in
- * the cache alongside the real one. Naming both is honest; guessing is not.
- */
-function matchesForCwd(cwd, projects) {
-  const matched = projects
-    .filter((p) => p.root_path)
-    .map((p) => ({ ...p, root_path: p.root_path.replace(/[/\\]$/, "") }))
-    .filter((p) => cwd === p.root_path || cwd.startsWith(p.root_path + path.sep));
-  if (!matched.length) return [];
-
-  const deepest = Math.max(...matched.map((p) => p.root_path.length));
-  return matched
-    .filter((p) => p.root_path.length === deepest)
-    .sort((a, b) => a.name.localeCompare(b.name));
-}
+import { readProjectCache, matchesForCwd } from "./projectCache.js";
 
 const WORKFLOW = `WayContext indexes whole codebases into a symbol graph (calls, imports, inheritance, WordPress hooks), full-text and vector embeddings, plus git history, docs and confirmed rules.
 

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  readProjectCache, writeProjectCache, projectForCwd,
+  readProjectCache, writeProjectCache, projectForCwd, matchesForCwd,
   DEFAULT_MODE, DEFAULT_MCP_NAME,
 } from "../src/projectCache.js";
 
@@ -92,4 +92,15 @@ test("projectForCwd tolerates a trailing slash on the stored root", () => {
 
 test("projectForCwd returns null when nothing is indexed", () => {
   assert.equal(projectForCwd("/anywhere", []), null);
+});
+
+test("matchesForCwd keeps every name tied at the deepest root, sorted", () => {
+  const projects = [
+    { name: "b", root_path: "/r/x/" },
+    { name: "a", root_path: "/r/x" },
+    { name: "parent", root_path: "/r" },
+  ];
+  assert.deepEqual(matchesForCwd("/r/x/y", projects).map((p) => p.name), ["a", "b"]);
+  assert.equal(matchesForCwd("/r/x/y", projects)[0].root_path, "/r/x");
+  assert.deepEqual(matchesForCwd("/elsewhere", projects), []);
 });

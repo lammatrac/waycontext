@@ -16,6 +16,7 @@ import path from "node:path";
 
 import { MARKDOWN_TARGETS } from "./initTargets.js";
 import { extractExistingName, extractExistingPath } from "./claudeMdInit.js";
+import { matchesForCwd } from "./projectCache.js";
 import { requiredArgs } from "./operations.js";
 
 /**
@@ -127,4 +128,23 @@ export function fillArgs(op, argv, { name, root }) {
     deficit--;
   }
   return { argv: next, usedProject, usedRoot };
+}
+
+/**
+ * The indexed project whose stored root contains `cwd`, when that is unambiguous.
+ *
+ * `index` already records each project's root, so a repo indexed once is known
+ * by its path alone -- asking for its name again, merely because nobody wrote
+ * it into CLAUDE.md/AGENTS.md, was asking for something the database had. The
+ * deepest root wins (a project indexed at a subpackage beats its parent), and
+ * `root` is the stored root rather than `cwd`, so running from a subdirectory
+ * re-indexes the same tree instead of a fragment of it.
+ *
+ * Two names tied at the deepest root (a trial index left beside the real one)
+ * return null: the CLI acts on this name without asking, so it must not guess.
+ */
+export function projectFromIndexedRoot(cwd, projects) {
+  const matches = matchesForCwd(path.resolve(cwd), projects);
+  if (matches.length !== 1) return null;
+  return { name: matches[0].name, root: matches[0].root_path };
 }

@@ -92,3 +92,27 @@ export function projectForCwd(cwd, projects) {
   }
   return best;
 }
+
+/**
+ * Every project whose root contains `cwd`, deepest first, keeping ties.
+ *
+ * projectForCwd() above answers the hook's question ("which one project?") and
+ * breaks a tie arbitrarily, which is fine when the answer only picks the wording
+ * of an advisory note. The MCP instructions (which name a project as "almost
+ * certainly the one to pass") and the CLI (which acts on the name without
+ * asking) must not guess -- and two names for one root is common in practice,
+ * since an abandoned trial index of a repo stays in the cache alongside the
+ * real one. Returning both lets the caller refuse to pick.
+ */
+export function matchesForCwd(cwd, projects) {
+  const matched = projects
+    .filter((p) => p.root_path)
+    .map((p) => ({ ...p, root_path: p.root_path.replace(/[/\\]$/, "") }))
+    .filter((p) => cwd === p.root_path || cwd.startsWith(p.root_path + path.sep));
+  if (!matched.length) return [];
+
+  const deepest = Math.max(...matched.map((p) => p.root_path.length));
+  return matched
+    .filter((p) => p.root_path.length === deepest)
+    .sort((a, b) => a.name.localeCompare(b.name));
+}

@@ -28,7 +28,9 @@ import {
   selectTargets, skippedTargets, planMarkdownWrite, mergeVscodeMcp, VSCODE_MCP_PATH,
   MARKDOWN_TARGETS,
 } from "./initTargets.js";
-import { findProjectMarker, needsProjectName, fillArgs } from "./projectResolve.js";
+import {
+  findProjectMarker, needsProjectName, fillArgs, projectFromIndexedRoot,
+} from "./projectResolve.js";
 import { upsertHook, removeHook } from "./hookInit.js";
 import { mergeGateSettings, removeGateSettings, mergeGitignore } from "./gateInit.js";
 import {
@@ -368,8 +370,9 @@ function noProjectMessage(op, projects) {
 /**
  * The positional arguments to actually run with.
  *
- * Order: the name written into the repo's agent files, then the sole indexed
- * project, then a prompt, then an error. The prompt is skipped without a TTY --
+ * Order: the name written into the repo's agent files, then the indexed project
+ * whose stored root contains cwd, then the sole indexed project, then a prompt,
+ * then an error. The prompt is skipped without a TTY --
  * an agent, a CI job or a piped invocation must fail with a message rather than
  * block forever on a question nobody can answer.
  */
@@ -378,7 +381,7 @@ async function resolveArgs(op) {
   if (!wantsName && !op.cli?.rootDefault) return args;
 
   const marker = findProjectMarker(process.cwd());
-  const root = marker?.root ?? process.cwd();
+  let root = marker?.root ?? process.cwd();
   let name = marker?.name ?? null;
   let source = marker ? `from ${displayPath(marker.file)}` : null;
   let rl = null;
@@ -388,7 +391,12 @@ async function resolveArgs(op) {
       // A fresh install has no schema yet, and `index` is the command that
       // creates it -- so a failure to read the project list is "none", not fatal.
       const projects = await listProjects().catch(() => []);
-      if (projects.length === 1) {
+      const indexed = projectFromIndexedRoot(process.cwd(), projects);
+      if (indexed) {
+        name = indexed.name;
+        root = indexed.root;
+        source = `indexed at ${displayPath(indexed.root)}`;
+      } else if (projects.length === 1) {
         name = projects[0].name;
         source = "the only indexed project";
       } else if (process.stdin.isTTY) {

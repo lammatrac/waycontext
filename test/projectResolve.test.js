@@ -6,6 +6,7 @@ import path from "node:path";
 
 import {
   searchDirs, findProjectMarker, positionals, needsProjectName, fillArgs,
+  projectFromIndexedRoot,
 } from "../src/projectResolve.js";
 import { buildSection } from "../src/claudeMdInit.js";
 import { operations, findOperation } from "../src/operations.js";
@@ -183,4 +184,43 @@ test("rootDefault names the last cli argument of every operation that declares i
 
 test("index_project declares rootDefault", () => {
   assert.equal(index.cli.rootDefault, "path");
+});
+
+// --- projectFromIndexedRoot: the index itself remembers which root is which project
+
+const indexed = [
+  { name: "welt-depot", root_path: "/srv/wlx/welt-depot" },
+  { name: "outer", root_path: "/srv/mono" },
+  { name: "inner", root_path: "/srv/mono/packages/api" },
+  { name: "trial-a", root_path: "/srv/dup/" },
+  { name: "trial-b", root_path: "/srv/dup" },
+  { name: "never-indexed", root_path: null },
+];
+
+test("cwd at an indexed root resolves to that project and its root", () => {
+  assert.deepEqual(projectFromIndexedRoot("/srv/wlx/welt-depot", indexed),
+    { name: "welt-depot", root: "/srv/wlx/welt-depot" });
+});
+
+test("a subdirectory resolves to the indexed root above it", () => {
+  assert.deepEqual(projectFromIndexedRoot("/srv/wlx/welt-depot/wp_data/plain", indexed),
+    { name: "welt-depot", root: "/srv/wlx/welt-depot" });
+});
+
+test("the deepest indexed root wins over a parent project", () => {
+  assert.equal(projectFromIndexedRoot("/srv/mono/packages/api/src", indexed).name, "inner");
+  assert.equal(projectFromIndexedRoot("/srv/mono/packages", indexed).name, "outer");
+});
+
+test("two names for the same root is not guessed between", () => {
+  assert.equal(projectFromIndexedRoot("/srv/dup/sub", indexed), null);
+});
+
+test("a sibling whose path merely shares a prefix does not match", () => {
+  assert.equal(projectFromIndexedRoot("/srv/wlx/welt-depot-old", indexed), null);
+});
+
+test("no indexed root containing cwd resolves to null", () => {
+  assert.equal(projectFromIndexedRoot("/home/someone", indexed), null);
+  assert.equal(projectFromIndexedRoot("/home/someone", []), null);
 });
